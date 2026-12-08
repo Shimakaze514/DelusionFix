@@ -639,6 +639,8 @@ pub(crate) fn in_taken(at: usize, len: usize) -> bool {
 
 /// Shrinks `[win_start, win_end)` so padding around `[address, end)` stops
 /// at any adjacent GPU-owned or taken range instead of spanning over it.
+/// Returns an empty range `(address, address)` if `[address, end)` itself is
+/// completely covered by an owned/taken range.
 pub(crate) fn clamp_window_around_taken(
     address: usize,
     end: usize,
@@ -654,9 +656,52 @@ pub(crate) fn clamp_window_around_taken(
             win_start = win_start.max(r_end);
         } else if r_start >= end {
             win_end = win_end.min(r_start);
+        } else if r_start <= address && r_end >= end {
+            return (address, address);
+        } else if r_start <= address {
+            win_start = win_start.max(r_end);
+        } else if r_end >= end {
+            win_end = win_end.min(r_start);
         }
     }
+    if win_start >= win_end {
+        return (address, address);
+    }
     (win_start, win_end)
+}
+
+/// Returns the subranges of `[from, to)` that do not overlap any `Owner::Taken`
+/// buffer. Preserves order and avoids reading stale title memory inside taken
+/// GPU-owned buffers.
+pub(crate) fn non_taken_subranges(from: usize, to: usize) -> Vec<(usize, usize)> {
+    if from >= to {
+        return Vec::new();
+    }
+    if !touches_taken(from, to - from) {
+        return vec![(from, to)];
+    }
+    let owned = owned_map();
+    let mut taken: Vec<(usize, usize)> = meeting(&owned, from, to)
+        .filter(|(_, _, owner)| *owner == Owner::Taken)
+        .map(|(s, e, _)| (s, e))
+        .collect();
+    // `meeting` yields overlapping ranges highest-first; reverse for ascending subtraction.
+    taken.reverse();
+    let mut out = Vec::with_capacity(taken.len() + 1);
+    let mut cursor = from;
+    for (r_start, r_end) in taken {
+        if r_start > cursor {
+            out.push((cursor, r_start.min(to)));
+        }
+        cursor = cursor.max(r_end);
+        if cursor >= to {
+            break;
+        }
+    }
+    if cursor < to {
+        out.push((cursor, to));
+    }
+    out
 }
 
 /// The starts of the taken buffers sharing a byte with `[at, at + len)`.
@@ -683,6 +728,8 @@ pub(crate) fn take(start: usize, len: usize) -> bool {
     ANY_TAKEN.store(true, Relaxed);
     TAKEN_NOW[0].fetch_add(1, Relaxed);
     TAKEN_NOW[1].fetch_add(len as u64, Relaxed);
+    drop(owned);
+    crate::shadow::evict_loose_overlapping(start as u64, len as u64);
     true
 }
 
@@ -1568,6 +1615,23 @@ mod tests {
         let (start, end) = clamp_window_around_taken(0x2022_0000, 0x2023_0000, 0x2000_0000, 0x2040_0000);
         assert_eq!(start, 0x2020_0000);
         assert_eq!(end, 0x2030_0000);
+
+        // Prefix and suffix overlaps trim the edges; full cover returns empty.
+        assert_eq!(
+            clamp_window_around_taken(0x2018_0000, 0x2024_0000, 0x2000_0000, 0x2040_0000),
+            (0x2020_0000, 0x2030_0000)
+        );
+        assert_eq!(
+            clamp_window_around_taken(0x2012_0000, 0x2014_0000, 0x2010_0000, 0x2020_0000),
+            (0x2012_0000, 0x2012_0000)
+        );
+        // Interior gap subtraction returns only non-taken segments.
+        assert_eq!(
+            non_taken_subranges(0x2000_0000, 0x2045_0000),
+            vec![(0x2000_0000, 0x2010_0000), (0x2020_0000, 0x2030_0000), (0x2040_0000, 0x2045_0000)]
+        );
+        assert!(untake(0x2010_0000));
+        assert!(untake(0x2030_0000));
     }
 }
 

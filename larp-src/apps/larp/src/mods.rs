@@ -46,20 +46,48 @@ fn find_mfg_dll() -> Option<PathBuf> {
     if !enabled {
         return None;
     }
-    let mut candidates = Vec::new();
+    let mut mfg_dirs = Vec::new();
     if let Ok(exe) = std::env::current_exe() {
         if let Some(bin_dir) = exe.parent() {
-            candidates.push(bin_dir.join("mfg").join("winmm.dll"));
+            mfg_dirs.push(bin_dir.join("mfg"));
             if let Some(root) = bin_dir.parent() {
-                candidates.push(root.join("mfg").join("winmm.dll"));
+                mfg_dirs.push(root.join("mfg"));
             }
         }
     }
     if let Some(local) = std::env::var_os("LOCALAPPDATA").map(PathBuf::from) {
-        candidates.push(local.join("larp").join("mfg").join("winmm.dll"));
-        candidates.push(local.join("darner").join("mfg").join("winmm.dll"));
+        mfg_dirs.push(local.join("larp").join("mfg"));
+        mfg_dirs.push(local.join("darner").join("mfg"));
+    }
+    let mut candidates = Vec::new();
+    for dir in mfg_dirs {
+        if let Ok(active) = std::fs::read_to_string(dir.join("active.txt")) {
+            if let Some(line) = active.lines().map(str::trim).find(|l| !l.is_empty() && !l.starts_with(['#', ';'])) {
+                let mut parts = line.split('|').map(str::trim);
+                // `<subdir>|<dll>`; both are plain names, so a written file
+                // cannot point the loader at a DLL elsewhere on disk.
+                if let (Some(subdir), Some(dll_name)) = (parts.next(), parts.next())
+                    && mfg_name(subdir)
+                    && mfg_name(dll_name)
+                {
+                    candidates.push(dir.join(subdir).join(dll_name));
+                }
+            }
+        }
+        candidates.push(dir.join("winmm.dll"));
+        candidates.push(dir.join("rtx40").join("winmm.dll"));
+        candidates.push(dir.join("rtx30").join("winmm.dll"));
     }
     candidates.into_iter().find(|p| p.is_file())
+}
+
+/// Whether `name` is one path component a `mfg\active.txt` line may name: no
+/// separators, no `..`, nothing absolute.
+fn mfg_name(name: &str) -> bool {
+    !name.is_empty()
+        && name != ".."
+        && name != "."
+        && name.chars().all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-'))
 }
 
 /// Loads MFG Unlocker before D3D12 / Streamline initialization when requested.

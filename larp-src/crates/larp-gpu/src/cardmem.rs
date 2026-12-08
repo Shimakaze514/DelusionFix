@@ -211,7 +211,11 @@ fn look() -> (Option<Figures>, u64) {
     }
     let result = (l.figures, l.heaps);
     drop(l);
-    let spares = if result.0.is_some_and(|f| f.used <= f.target()) { 64 } else { SPARES_TIGHT };
+    let spares = match result.0 {
+        Some(f) if f.used <= f.target() => 64,
+        Some(f) if low_vram_budget(f.budget) && (f.used >= f.budget || f.used > f.target().saturating_add(f.reserve() / 2)) => 0,
+        _ => SPARES_TIGHT,
+    };
     crate::texheap::keep_spares(spares);
     result
 }
@@ -281,18 +285,25 @@ pub(crate) fn may_grow(bytes: u64) -> bool {
 /// Whether the card should use low-VRAM limits (`budget < LOW_VRAM_UNDER`, or
 /// overridden with `LARP_LOW_VRAM=1`/`0`). Latched once budget figures exist.
 pub(crate) fn low_vram() -> bool {
-    static ASKED: std::sync::LazyLock<Option<bool>> =
-        std::sync::LazyLock::new(|| match std::env::var("LARP_LOW_VRAM").as_deref() {
-            Ok("1") => Some(true),
-            Ok("0") => Some(false),
-            _ => None,
-        });
-    static BY_BUDGET: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    ASKED.unwrap_or_else(|| match BY_BUDGET.get() {
+    LOW_VRAM_ASKED.unwrap_or_else(|| match LOW_VRAM_BY_BUDGET.get() {
         Some(&low) => low,
-        None => figures().is_some_and(|f| *BY_BUDGET.get_or_init(|| budget_triggers_low_vram(f.budget))),
+        None => figures().is_some_and(|f| low_vram_budget(f.budget)),
     })
 }
+
+/// [`low_vram`] for a budget the caller already has: it never asks the card
+/// again, so it may be called from inside [`look`] without re-entering it.
+fn low_vram_budget(budget: u64) -> bool {
+    LOW_VRAM_ASKED.unwrap_or_else(|| *LOW_VRAM_BY_BUDGET.get_or_init(|| budget_triggers_low_vram(budget)))
+}
+
+static LOW_VRAM_ASKED: std::sync::LazyLock<Option<bool>> =
+    std::sync::LazyLock::new(|| match std::env::var("LARP_LOW_VRAM").as_deref() {
+        Ok("1") => Some(true),
+        Ok("0") => Some(false),
+        _ => None,
+    });
+static LOW_VRAM_BY_BUDGET: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
 
 /// Whether card memory use currently exceeds the layer's target.
 pub(crate) fn over_target() -> bool {

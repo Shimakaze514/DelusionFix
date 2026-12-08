@@ -265,10 +265,44 @@ fn give(kind: usize, heap: usize, at: u64, len: u64) {
     COUNT[1].fetch_add(1, Ordering::Relaxed);
 }
 
+/// Releases any completely empty card heaps immediately when card memory is
+/// above the layer's target.
+pub(crate) fn trim_empty_card_heaps() {
+    if !crate::cardmem::over_target() {
+        return;
+    }
+    let released: Vec<Heap> = {
+        let mut pools = pools();
+        let pool = &mut pools[Kind::Card as usize];
+        let mut out = Vec::new();
+        for slot in &mut pool.heaps {
+            if slot.as_ref().is_some_and(Heap::empty)
+                && let Some(h) = slot.take()
+            {
+                out.push(h);
+            }
+        }
+        if !out.is_empty() {
+            note_held(pool, Kind::Card);
+        }
+        out
+    };
+    if !released.is_empty() {
+        let count = released.len() as u64;
+        crate::hostmem::heap_of_pieces_gone(crate::hostmem::Place::Card, HEAP * count);
+        COUNT[3].fetch_add(count, Ordering::Relaxed);
+        drop(released);
+    }
+}
+
 /// A piece free again: joined with the free pieces beside it. A heap it
 /// leaves empty is released unless it is its kind's spare (module comment,
 /// "Heaps go back").
 fn put_back(kind: usize, heap: usize, mut at: u64, mut len: u64) {
+    // Read before the table's lock: `over_target()` asks the card for its
+    // figures and may trim the streamed textures' heaps, neither of which
+    // may happen under `POOLS` (module comment, "Heaps go back").
+    let card_over_target = kind == Kind::Card as usize && crate::cardmem::over_target();
     let released = {
         let mut pools = pools();
         let pool = &mut pools[kind];
@@ -286,7 +320,13 @@ fn put_back(kind: usize, heap: usize, mut at: u64, mut len: u64) {
             len += n;
         }
         h.free.insert(at, len);
-        let keep = if ahead_mode() == 2 { spares(kind) } else { 1 };
+        let keep = if card_over_target {
+            0
+        } else if ahead_mode() == 2 {
+            spares(kind)
+        } else {
+            1
+        };
         let keep = if ahead_mode() == 2 && kind == Kind::Upload as usize && held_bytes(pool) <= upload_bound() {
             usize::MAX
         } else {

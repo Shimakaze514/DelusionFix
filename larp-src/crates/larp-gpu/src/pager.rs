@@ -189,7 +189,10 @@ pub fn install(title: Title, in_flight: fn(usize, usize) -> bool, budget: Option
 fn lower_budget() {
     let mut asked = ASKED.load(Relaxed) & !0xFFFF;
     let mut source = "--stream-budget";
-    if asked == 0 && std::env::var("LARP_STREAM_AUTO").is_ok_and(|v| matches!(v.trim(), "1" | "on" | "true")) {
+    let auto_on = std::env::var("LARP_STREAM_AUTO")
+        .map(|v| !matches!(v.trim().to_ascii_lowercase().as_str(), "0" | "off" | "false" | "no"))
+        .unwrap_or(true);
+    if asked == 0 && auto_on {
         let (process, physical) = card_memory();
         asked = auto_stream_budget(process, physical);
         source = "LARP_STREAM_AUTO";
@@ -245,7 +248,8 @@ fn lower_budget() {
 /// starves the title's streaming (larpcity/larp #2136, issue #2015).
 const AUTO_LEAST: u64 = 1536 << 20;
 
-/// `LARP_STREAM_AUTO=1` (off by default; larpcity/larp #1122 by skid, with #2136's floor by
+/// `LARP_STREAM_AUTO=1` (on by default; `LARP_STREAM_AUTO=0` keeps the title's
+/// budget as asked; larpcity/larp #1122 by skid, with #2136's floor by
 /// 4ledmt), where the launch asks no budget: on a card under 10 GiB (`physical`, its own
 /// memory), a third of the smaller of it and the process's budget on it (`process`), at least
 /// [`AUTO_LEAST`]; else none (0: the title's stands). Leaves the rest of the card to the

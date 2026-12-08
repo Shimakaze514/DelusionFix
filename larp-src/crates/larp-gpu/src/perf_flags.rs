@@ -33,11 +33,7 @@ pub(crate) fn opt_copy_batch() -> bool {
 
 pub(crate) fn heap_copy_compact() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| {
-        let on = std::env::var_os("LARP_HEAP_COPY_COMPACT").is_some_and(|v| v == "1");
-        tracing::info!(on, "perf: graphics heap copy compaction (LARP_HEAP_COPY_COMPACT)");
-        on
-    })
+    env_bool(&ON, "LARP_HEAP_COPY_COMPACT", "graphics heap copy compaction")
 }
 
 pub(crate) fn copy_timings() -> bool {

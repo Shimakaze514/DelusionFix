@@ -3047,10 +3047,24 @@ impl Shadow {
     fn copy(&self, from: usize, to: usize) -> usize {
         let (start, end) = (self.start as usize, (self.start + self.len) as usize);
         let (from, to) = (from.max(start), to.min(end));
-        #[cfg(feature = "diagnostics")]
-        if from < to {
-            crate::regions::read(from, to);
+        if from >= to {
+            return 0;
         }
+        if self.window && crate::regions::touches_taken(from, to - from) {
+            let mut copied = 0usize;
+            for (a, b) in crate::regions::non_taken_subranges(from, to) {
+                #[cfg(feature = "diagnostics")]
+                crate::regions::read(a, b);
+                // SAFETY: inside the mapping (`a` and `b` are within `[start, end)`).
+                let at = unsafe { self.data.add(a - start) };
+                crate::host::copy_mapped(at, a as *const u8, b - a, false);
+                self.card_changed(a - start, b - start);
+                copied += b - a;
+            }
+            return copied;
+        }
+        #[cfg(feature = "diagnostics")]
+        crate::regions::read(from, to);
         // SAFETY: inside the mapping (`from` and `to` are within the buffer).
         let at = unsafe { self.data.add(from - start) };
         crate::host::copy_mapped(at, from as *const u8, to - from, false);
@@ -4857,6 +4871,43 @@ fn cover(windows: impl Iterator<Item = (u64, u64)>) -> u64 {
 /// Copies of title memory outside buffers, by (start, length).
 static LOOSE: Mutex<BTreeMap<(u64, u64), Arc<Shadow>>> = Mutex::new(BTreeMap::new());
 
+/// Evicts any loose title-memory windows that overlap `[start, start + len)`
+/// when a GPU-owned (`taken`) buffer is created there, so stale windows never
+/// remain in `LOOSE` or stage views over GPU-owned memory.
+pub(crate) fn evict_loose_overlapping(start: u64, len: u64) {
+    let end = start.saturating_add(len);
+    if start >= end {
+        return;
+    }
+    let mut removed = Vec::new();
+    {
+        let mut map = LOOSE.lock().unwrap_or_else(|e| e.into_inner());
+        let keys: Vec<(u64, u64)> = map
+            .keys()
+            .copied()
+            .filter(|&(w_start, w_len)| w_start < end && w_start.saturating_add(w_len) > start)
+            .collect();
+        if keys.is_empty() {
+            return;
+        }
+        let mut min_start = u64::MAX;
+        let mut max_end = 0u64;
+        for k in keys {
+            min_start = min_start.min(k.0);
+            max_end = max_end.max(k.0.saturating_add(k.1));
+            if let Some(s) = map.remove(&k) {
+                removed.push(s);
+            }
+        }
+        // Changed with the copies' table locked (`descriptor::stage::changed`
+        // asks for it); the shadows are dropped below, outside the lock.
+        if min_start < max_end {
+            crate::descriptor::stage::changed(min_start, max_end);
+        }
+    }
+    drop(removed);
+}
+
 #[track_caller]
 fn loose(address: u64, end: u64, unsized_ask: bool) -> Option<Arc<Shadow>> {
     let mut map = LOOSE.lock().unwrap_or_else(|e| e.into_inner());
@@ -4868,6 +4919,9 @@ fn loose(address: u64, end: u64, unsized_ask: bool) -> Option<Arc<Shadow>> {
         start as usize,
         (start + len) as usize,
     );
+    if clamped_start >= clamped_end {
+        return None;
+    }
     let (start, len) = (clamped_start as u64, (clamped_end - clamped_start) as u64);
     // A window that would begin in the first 64 KiB, for an ask above it
     // ([`NULL_PAGE`]): none either. One run refused every ask below
@@ -4911,9 +4965,16 @@ fn loose(address: u64, end: u64, unsized_ask: bool) -> Option<Arc<Shadow>> {
         crate::descriptor::stage::changed(start, start + len);
         return Some(shadow);
     }
-    // Partly over a taken buffer (`crate::wcheap`): mirrored as any window,
-    // its bytes there title memory's (counted, and said).
+    // Partly over a taken buffer (`crate::wcheap`): a stale WC-heap ask over
+    // a taken buffer must not create a CPU-mirrored window over GPU-owned memory.
     if crate::regions::touches_taken(start as usize, len as usize) {
+        let ask_len = (end - address).max(1) as usize;
+        if crate::regions::in_wc_heap(address as usize, ask_len)
+            || crate::regions::touches_taken(address as usize, ask_len)
+        {
+            drop(map);
+            return None;
+        }
         crate::regions::window_over_taken(
             address as usize,
             (end - address) as usize,

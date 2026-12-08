@@ -57,16 +57,33 @@ pub(super) enum Mode {
     Live,
 }
 
+static EXPLICIT: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
 pub(super) fn mode() -> Mode {
     static MODE: OnceLock<Mode> = OnceLock::new();
-    *MODE.get_or_init(|| match std::env::var("LARP_RECORD_SIDE").as_deref().map(str::trim) {
-        Err(_) | Ok("") | Ok("0") => Mode::Off,
-        Ok("report") => Mode::Report,
-        Ok("verify") => Mode::Verify,
-        Ok("1") => Mode::Live,
-        Ok(other) => {
-            tracing::warn!("record side: LARP_RECORD_SIDE={other} is none of report, verify and 1; off");
-            Mode::Off
+    *MODE.get_or_init(|| {
+        let val = std::env::var("LARP_RECORD_SIDE");
+        match val.as_deref().map(str::trim) {
+            Err(_) | Ok("") => Mode::Live,
+            Ok(v) if v == "0" || v.eq_ignore_ascii_case("off") || v.eq_ignore_ascii_case("false") || v.eq_ignore_ascii_case("no") => {
+                Mode::Off
+            }
+            Ok(v) if v.eq_ignore_ascii_case("report") => {
+                EXPLICIT.store(true, Relaxed);
+                Mode::Report
+            }
+            Ok(v) if v.eq_ignore_ascii_case("verify") => {
+                EXPLICIT.store(true, Relaxed);
+                Mode::Verify
+            }
+            Ok(v) if v == "1" || v.eq_ignore_ascii_case("live") || v.eq_ignore_ascii_case("on") => {
+                EXPLICIT.store(true, Relaxed);
+                Mode::Live
+            }
+            Ok(other) => {
+                tracing::warn!("record side: LARP_RECORD_SIDE={other} is none of 0, report, verify and 1; off");
+                Mode::Off
+            }
         }
     })
 }
@@ -94,8 +111,12 @@ struct Parts {
 
 fn parts() -> Parts {
     static PARTS: OnceLock<Parts> = OnceLock::new();
+    let _ = mode();
     *PARTS.get_or_init(|| match std::env::var("LARP_RECORD_SIDE_PARTS") {
-        Err(_) => Parts { priority: true, reserve: true },
+        Err(_) => Parts {
+            priority: true,
+            reserve: EXPLICIT.load(Relaxed),
+        },
         Ok(text) => {
             let mut parts = Parts { priority: false, reserve: false };
             for word in text.split([',', ' ', '+']).map(str::trim).filter(|w| !w.is_empty()) {
@@ -761,10 +782,36 @@ pub(super) fn register(thread: *mut c_void, class: Class, detail: usize, creatio
         }
     }
     let mut threads = THREADS.lock().unwrap_or_else(|e| e.into_inner());
-    let old = threads.get_or_insert_with(HashMap::new).insert(id, Known { class, handle: handle as usize, creation_call, asked: None });
+    let map = threads.get_or_insert_with(HashMap::new);
+    // A thread that ends leaves the duplicated handle kept to read it, so a
+    // long session would gather one per title thread; drop them now and then
+    // (one `WaitForSingleObject` each, off the frame's critical path).
+    static PRUNE: AtomicU64 = AtomicU64::new(0);
+    if PRUNE.fetch_add(1, Relaxed) % 64 == 0 && !map.is_empty() {
+        prune_ended(map);
+    }
+    let old = map.insert(id, Known { class, handle: handle as usize, creation_call, asked: None });
     if let Some(old) = old.filter(|old| old.handle != 0) {
         host!("kernel32.dll", "CloseHandle": extern "system" fn(*mut c_void) -> i32)(old.handle as *mut c_void);
     }
+}
+
+/// Drops the entries of threads that have ended, closing the handle kept for
+/// each: their ids are never asked about again.
+fn prune_ended(threads: &mut HashMap<u32, Known>) {
+    const WAIT_TIMEOUT: u32 = 0x0000_0102;
+    let wait = host!("kernel32.dll", "WaitForSingleObject": extern "system" fn(*mut c_void, u32) -> u32);
+    let close = host!("kernel32.dll", "CloseHandle": extern "system" fn(*mut c_void) -> i32);
+    threads.retain(|_, known| {
+        if known.handle == 0 {
+            return false;
+        }
+        let alive = wait(known.handle as *mut c_void, 0) == WAIT_TIMEOUT;
+        if !alive {
+            close(known.handle as *mut c_void);
+        }
+        alive
+    });
 }
 
 /// The mask `1` binds a thread of `class` to, if `reserve` is live and
@@ -1069,10 +1116,15 @@ fn unsorted_warning() {
 /// Says the mode and starts the lines. Called once from `placement::start`,
 /// before title code runs.
 pub(super) fn start() {
-    if !on() {
+    let m = mode();
+    if m == Mode::Off {
         return;
     }
     let p = parts();
+    if !EXPLICIT.load(Relaxed) {
+        tracing::info!("record side: render and recording threads held at highest priority (LARP_RECORD_SIDE=0 turns it off)");
+        return;
+    }
     tracing::info!(
         "record side (LARP_RECORD_SIDE={}, parts {}, pools {}): {}; a line once the world is up, every 5 s and at exit",
         mode_text(),

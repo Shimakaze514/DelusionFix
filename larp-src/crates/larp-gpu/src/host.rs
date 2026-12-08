@@ -2408,11 +2408,13 @@ pub(crate) struct HostList {
     /// writes are (`Step::GpuWrite`) so that the flight's landing puts
     /// them into title memory. Set anew at each submission of the list.
     card_declared: Mutex<Vec<(std::sync::Arc<crate::shadow::Shadow>, usize, usize)>>,
+    has_card_declared: std::sync::atomic::AtomicBool,
     /// With [`refresh_late`]: the ranges of host copies this submission's
     /// card copies write from another copy (copy, address, bytes, the
     /// other copy), kept closed until the flight lands ([`Closed`]). Set
     /// anew at each submission of the list.
     card_closed: Mutex<Vec<(std::sync::Arc<crate::shadow::Shadow>, usize, usize, std::sync::Arc<crate::shadow::Shadow>)>>,
+    has_card_closed: std::sync::atomic::AtomicBool,
     /// The list's number ([`fresh_id`]), taken anew at every reset: two
     /// equal ones are the same list with no reset between.
     id: std::sync::atomic::AtomicU64,
@@ -4295,6 +4297,9 @@ type Closed = (std::sync::Arc<crate::shadow::Shadow>, Vec<(usize, usize)>, std::
 fn closed_ranges(runs: &[&HostList]) -> Vec<Closed> {
     let mut out: Vec<Closed> = Vec::new();
     for list in runs {
+        if !list.has_card_closed.load(Ordering::Relaxed) {
+            continue;
+        }
         for (copy, address, len, from) in list.card_closed.lock().unwrap_or_else(|e| e.into_inner()).iter() {
             let range = (*address, *address + *len);
             match out.iter_mut().find(|(c, _, f)| std::sync::Arc::ptr_eq(c, copy) && std::sync::Arc::ptr_eq(f, from)) {
@@ -4541,12 +4546,16 @@ impl Touch {
                     t.held.insert(key);
                 }
             }
-            for (shadow, address, len) in list.card_declared.lock().unwrap_or_else(|e| e.into_inner()).iter() {
-                add(&mut t.writes, Arc::as_ptr(shadow) as usize, *address, *address + *len);
+            if list.has_card_declared.load(Ordering::Relaxed) {
+                for (shadow, address, len) in list.card_declared.lock().unwrap_or_else(|e| e.into_inner()).iter() {
+                    add(&mut t.writes, Arc::as_ptr(shadow) as usize, *address, *address + *len);
+                }
             }
-            for (shadow, address, len, from) in list.card_closed.lock().unwrap_or_else(|e| e.into_inner()).iter() {
-                add(&mut t.writes, Arc::as_ptr(shadow) as usize, *address, *address + *len);
-                add(&mut t.steps, Arc::as_ptr(from) as usize, *address, *address + *len);
+            if list.has_card_closed.load(Ordering::Relaxed) {
+                for (shadow, address, len, from) in list.card_closed.lock().unwrap_or_else(|e| e.into_inner()).iter() {
+                    add(&mut t.writes, Arc::as_ptr(shadow) as usize, *address, *address + *len);
+                    add(&mut t.steps, Arc::as_ptr(from) as usize, *address, *address + *len);
+                }
             }
             for &(shadow, from, end) in list.card_reads.lock().unwrap_or_else(|e| e.into_inner()).iter() {
                 add(&mut t.steps, shadow, from, end);
@@ -6416,8 +6425,10 @@ fn declared_writes(runs: &[&HostList]) -> Vec<Declared> {
             }
         }
         // What the list's card copies write ([`copy_late`]).
-        for (shadow, address, len) in list.card_declared.lock().unwrap_or_else(|e| e.into_inner()).iter() {
-            add(shadow, *address, *len);
+        if list.has_card_declared.load(Ordering::Relaxed) {
+            for (shadow, address, len) in list.card_declared.lock().unwrap_or_else(|e| e.into_inner()).iter() {
+                add(shadow, *address, *len);
+            }
         }
     }
     back
@@ -6696,7 +6707,9 @@ impl Host {
                 hudless: std::sync::atomic::AtomicU64::new(0),
                 card_fills: Mutex::default(),
                 card_declared: Mutex::default(),
+                has_card_declared: std::sync::atomic::AtomicBool::new(false),
                 card_closed: Mutex::default(),
+                has_card_closed: std::sync::atomic::AtomicBool::new(false),
                 id: std::sync::atomic::AtomicU64::new(fresh_id()),
                 refresh_epoch: std::sync::atomic::AtomicU64::new(0),
                 _alive: Counted::new(),
@@ -7946,7 +7959,12 @@ impl Host {
     /// `flown`: the submission is sent ahead with [`late`]. Its compare
     /// then stores the hashes it makes (see [`flagged_pieces`] and
     /// `crate::shadow`'s notes on the relay).
-    fn card_before(&self, runs: &[&HostList], flown: bool) -> Option<CardPlan> {
+    fn card_before(
+        &self,
+        runs: &[&HostList],
+        card_writes: &[(std::sync::Arc<crate::shadow::Shadow>, usize, usize)],
+        flown: bool,
+    ) -> Option<CardPlan> {
         let _zone = larp_tracy::zone!("card_before: copies in the card's memory up");
         use std::sync::Arc;
         // The ranges this submission's shaders may write, per copy.
@@ -7961,22 +7979,22 @@ impl Host {
                 declared.push((shadow.clone(), Vec::new()));
                 index
             });
-            let range = (address, address + len);
-            let ranges = &mut declared[index].1;
-            if !ranges.contains(&range) {
-                ranges.push(range);
-            }
+            declared[index].1.push((address, address + len));
         };
+        for &(ref shadow, address, len) in card_writes {
+            declare(shadow, address, len);
+        }
         for list in runs {
-            for step in &list.deferred().copies {
-                if let Step::GpuWrite(shadow, address, len) = step {
+            // What the list's card copies write ([`copy_late`]).
+            if list.has_card_declared.load(Ordering::Relaxed) {
+                for (shadow, address, len) in list.card_declared.lock().unwrap_or_else(|e| e.into_inner()).iter() {
                     declare(shadow, *address, *len);
                 }
             }
-            // What the list's card copies write ([`copy_late`]).
-            for (shadow, address, len) in list.card_declared.lock().unwrap_or_else(|e| e.into_inner()).iter() {
-                declare(shadow, *address, *len);
-            }
+        }
+        for (_, ranges) in &mut declared {
+            ranges.sort_unstable();
+            ranges.dedup();
         }
         // The compute flights in the air the sends below go behind
         // ([`Host::graphics_send`]): the newest, and the host copies they
@@ -9887,6 +9905,7 @@ impl Host {
         }
         crate::submitzones::to(crate::submitzones::Place::Flush);
         batch.flush();
+        let card_writes = std::mem::take(&mut batch.card_writes);
         batch.refreshes.reuse();
         batch.index.reuse();
         BATCH_POOL.with(|b| *b.borrow_mut() = batch);
@@ -9972,7 +9991,7 @@ impl Host {
         // graphics queue ahead of them.
         crate::sparse::send(self);
         crate::submitzones::to(crate::submitzones::Place::CardBefore);
-        let card = self.card_before(runs, flown);
+        let card = self.card_before(runs, &card_writes, flown);
         if let Some(check) = card.as_ref().and_then(|c| c.check.clone()) {
             lists.push(Some(check));
         }
@@ -10708,6 +10727,12 @@ impl HostList {
         self.pass_state.store(false, Ordering::Relaxed);
         self.pipelines.lock().unwrap_or_else(|e| e.into_inner()).clear();
         self.card_reads.lock().unwrap_or_else(|e| e.into_inner()).clear();
+        if self.has_card_declared.swap(false, Ordering::Relaxed) {
+            self.card_declared.lock().unwrap_or_else(|e| e.into_inner()).clear();
+        }
+        if self.has_card_closed.swap(false, Ordering::Relaxed) {
+            self.card_closed.lock().unwrap_or_else(|e| e.into_inner()).clear();
+        }
         self.repeat.store(0, Ordering::Relaxed);
         self.hudless.store(0, Ordering::Relaxed);
         if let Some(c) = self.card_constants.lock().unwrap_or_else(|e| e.into_inner()).as_mut() {
@@ -11310,6 +11335,7 @@ impl HostList {
             dest.writing(dst, len);
         }
         self.card_declared.lock().unwrap_or_else(|e| e.into_inner()).push((dest.clone(), dst, len));
+        self.has_card_declared.store(true, Ordering::Relaxed);
         CARD_COPIES.with(|c| {
             c.borrow_mut().push(CardCopy {
                 src: source.clone(),
@@ -11972,8 +11998,12 @@ impl HostList {
         // submission (`crate::passrec`).
         #[cfg(feature = "diagnostics")]
         crate::passrec::submitted(self);
-        self.card_declared.lock().unwrap_or_else(|e| e.into_inner()).clear();
-        self.card_closed.lock().unwrap_or_else(|e| e.into_inner()).clear();
+        if self.has_card_declared.swap(false, Ordering::Relaxed) {
+            self.card_declared.lock().unwrap_or_else(|e| e.into_inner()).clear();
+        }
+        if self.has_card_closed.swap(false, Ordering::Relaxed) {
+            self.card_closed.lock().unwrap_or_else(|e| e.into_inner()).clear();
+        }
         for step in &self.deferred().copies {
             // The profiler's zone of the step, by kind (fine zones).
             let _zone = if larp_tracy::fine() {
@@ -12094,6 +12124,7 @@ impl HostList {
                                         b - a,
                                         source.clone(),
                                     ));
+                                    self.has_card_closed.store(true, Ordering::Relaxed);
                                     CARD_COPIES.with(|c| {
                                         c.borrow_mut().push(CardCopy {
                                             src: source.clone(),
@@ -12157,6 +12188,9 @@ impl HostList {
                     let snapshot = std::time::Instant::now();
                     let _phase = crate::vmcalls::enter(crate::vmcalls::Phase::Declare);
                     shadow.writing(*address, *len);
+                    if shadow.carded() {
+                        batch.card_writes.push((shadow.clone(), *address, *len));
+                    }
                     #[cfg(feature = "diagnostics")]
                     {
                         add(C::GpuWrites, 1);
@@ -12172,7 +12206,9 @@ impl HostList {
 }
 
 /// A submission's refreshes of host copies run on several threads, a copy
-/// to a thread, when a flush holds four or more.
+/// to a thread, when a flush holds four or more and its refreshes span at
+/// least 256 KiB in all; a smaller flush is done inline on the submitting
+/// thread, where waking the wide threads would cost more than it saves.
 ///
 /// A submission brings some sixty copies up to date: for each, the pages
 /// the title wrote are asked for and read through the kernel into the
@@ -12207,6 +12243,9 @@ struct Batch {
     /// for every refresh of a submission was tens of millions of
     /// comparisons a frame.
     index: FastMap<usize, usize>,
+    /// Carded [`Step::GpuWrite`] ranges collected during `run_deferred` so
+    /// [`Host::card_before`] does not re-scan every list's deferred steps.
+    card_writes: Vec<(std::sync::Arc<crate::shadow::Shadow>, usize, usize)>,
 }
 
 /// What a batch has gathered for one copy.
@@ -12346,7 +12385,17 @@ impl Batch {
     fn flush(&mut self) {
         let _zone = larp_tracy::zone!("flush: refreshes");
         self.index.clear();
-        let _phase = crate::vmcalls::enter(if self.refreshes.len() >= WIDE_FROM {
+        let total_span: usize = self
+            .refreshes
+            .iter()
+            .map(|r| {
+                let plain = if r.from <= r.to { r.to - r.from } else { 0 };
+                let exact: usize = r.exact.iter().map(|e| e.1.saturating_sub(e.0)).sum();
+                plain + exact
+            })
+            .sum();
+        let wide = self.refreshes.len() >= WIDE_FROM && total_span >= (256 << 10);
+        let _phase = crate::vmcalls::enter(if wide {
             crate::vmcalls::Phase::RefreshWide
         } else {
             crate::vmcalls::Phase::RefreshSmall
@@ -12365,7 +12414,7 @@ impl Batch {
             crate::watch::ask_ahead(&ranges);
             PREPARING[0].fetch_add(started.elapsed().as_micros() as u64, Ordering::Relaxed);
         }
-        if self.refreshes.len() >= WIDE_FROM {
+        if wide {
             // Each copy on its own, several at a time: a copy's refresh
             // writes that copy and reads title memory, nothing of another's.
             // The time counted is the time it took, not the threads' sum.

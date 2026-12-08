@@ -986,6 +986,41 @@ impl View {
         let row = |i: usize, sign: f64| [0, 1, 2].map(|j| (self.to_world[i][j] * sign) as f32);
         [row(0, 1.0), row(1, 1.0), row(2, -1.0), row(3, 1.0)]
     }
+
+    /// Detects discontinuous camera cuts, teleports, or FOV snaps relative to
+    /// `earlier` so frame-generation resets optical flow / temporal history.
+    fn is_camera_cut(&self, earlier: &View) -> bool {
+        if !camera_cut_reset_enabled() {
+            return false;
+        }
+        let [_, up_now, fwd_now, pos_now] = self.axes();
+        let [_, up_prev, fwd_prev, pos_prev] = earlier.axes();
+        let dx = pos_now[0] - pos_prev[0];
+        let dy = pos_now[1] - pos_prev[1];
+        let dz = pos_now[2] - pos_prev[2];
+        let dist_sq = dx * dx + dy * dy + dz * dz;
+        let fwd_dot = fwd_now[0] * fwd_prev[0] + fwd_now[1] * fwd_prev[1] + fwd_now[2] * fwd_prev[2];
+        let up_dot = up_now[0] * up_prev[0] + up_now[1] * up_prev[1] + up_now[2] * up_prev[2];
+        let fov_diff = (self.fov - earlier.fov).abs();
+        !dist_sq.is_finite()
+            || !fwd_dot.is_finite()
+            || !up_dot.is_finite()
+            || !fov_diff.is_finite()
+            || dist_sq > 225.0
+            || fwd_dot < 0.5
+            || up_dot < 0.5
+            || (dist_sq > 16.0 && fwd_dot < 0.85)
+            || fov_diff > 0.25
+    }
+}
+
+fn camera_cut_reset_enabled() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        std::env::var("LARP_FG_CAMERA_CUT_RESET")
+            .ok()
+            .is_none_or(|v| !matches!(v.trim().to_ascii_lowercase().as_str(), "0" | "off" | "false"))
+    })
 }
 
 /// A list of ours and its allocator, and our fence's value behind its
@@ -1907,7 +1942,8 @@ pub(crate) fn present(
         give_up(generator, format_args!("no textures for the generated frames"));
         return aside(p, failed);
     };
-    let reset = p.anew || inputs.reset || p.earlier.is_none();
+    let cut = p.earlier.as_ref().is_some_and(|e| view.is_camera_cut(e));
+    let reset = p.anew || inputs.reset || p.earlier.is_none() || cut;
     let earlier = p.earlier.unwrap_or(view);
     // FSR, DittoSR, and MVFG treat `render` as `max_render`, so dynamic-res
     // steps below the created ceiling reuse the existing context without
@@ -2319,7 +2355,11 @@ fn present_skodar(
     }
     let view = inputs.as_ref().and_then(|i| i.camera.as_ref().and_then(|camera| View::of(camera, i)));
     let earlier = held(&SKODAR_INPUTS).earlier;
-    let reset = inputs.as_ref().is_some_and(|i| i.reset) || view.is_some() != earlier.is_some();
+    let cut = match (&view, &earlier) {
+        (Some(v), Some(e)) => v.is_camera_cut(e),
+        _ => false,
+    };
+    let reset = inputs.as_ref().is_some_and(|i| i.reset) || view.is_some() != earlier.is_some() || cut;
     if reset {
         RESETS.fetch_add(1, Relaxed);
     }
@@ -2724,8 +2764,10 @@ fn streamline_projection_rejects_invalid_inputs() {
 /// The inputs of the frame last submitted, taken (each frame's once), for
 /// Streamline's frame generation. Consume the frame even with generation off.
 pub(crate) fn for_streamline(enabled: bool) -> Option<ForStreamline> {
+    static SL_CAMERA_EARLIER: Mutex<Option<View>> = Mutex::new(None);
     let inputs = held(&SUBMITTED).take()?;
     if !enabled {
+        *held(&SL_CAMERA_EARLIER) = None;
         return None;
     }
     for (size, (width, height, _)) in [inputs.render, inputs.vectors_size].into_iter().zip(inputs.copies.made_for) {
@@ -2740,6 +2782,14 @@ pub(crate) fn for_streamline(enabled: bool) -> Option<ForStreamline> {
         NO_CAMERA.fetch_add(1, Relaxed);
         return None;
     };
+    let view = inputs.camera.as_ref().and_then(|c| View::of(c, &inputs));
+    let mut earlier_slot = held(&SL_CAMERA_EARLIER);
+    let cut = match (&view, earlier_slot.as_ref()) {
+        (Some(v), Some(e)) => v.is_camera_cut(e),
+        _ => false,
+    };
+    *earlier_slot = view;
+    drop(earlier_slot);
     TITLE_FRAMES.fetch_add(1, Relaxed);
     Some(ForStreamline {
         depth: inputs.copies.depth.clone(),
@@ -2749,7 +2799,7 @@ pub(crate) fn for_streamline(enabled: bool) -> Option<ForStreamline> {
         projection,
         jitter: inputs.jitter,
         vectors_scale: inputs.vectors_scale,
-        reset: inputs.reset,
+        reset: inputs.reset || cut,
         depth_inverted: inputs.depth_inverted,
         vectors_jittered: inputs.vectors_jittered,
         keep: Box::new(inputs.copies.clone()),
@@ -2859,5 +2909,43 @@ mod pacing_tests {
             assert!(take_due(&mut waiting, last) == Some((Shown::Kept, 0)));
             assert!(waiting.is_empty());
         }
+    }
+
+    #[test]
+    fn camera_cut_detects_teleports_snaps_and_fov_jumps() {
+        use super::{Camera, View};
+        let make = |pos: [f32; 3], yaw_rad: f32, fov_deg: f32| {
+            let (s, c) = yaw_rad.sin_cos();
+            let cam = Camera {
+                matrix: [
+                    [c, 0.0, s, 0.0],
+                    [0.0, 1.0, 0.0, 0.0],
+                    [-s, 0.0, c, 0.0],
+                    [pos[0], pos[1], pos[2], 1.0],
+                ],
+                near: 0.1,
+                far: 1000.0,
+                fov_degrees: fov_deg,
+                aspect: 16.0 / 9.0,
+            };
+            View::of_parts(&cam, [0.1, 1000.0], fov_deg.to_radians(), false).unwrap()
+        };
+
+        let base = make([0.0, 0.0, 0.0], 0.0, 60.0);
+        // Fast driving: 7 m translation + 10 deg turn must NOT trigger reset.
+        let driving = make([0.0, 0.0, 7.0], 10.0_f32.to_radians(), 60.0);
+        assert!(!driving.is_camera_cut(&base));
+        // 90 deg angle snap triggers reset.
+        let snap90 = make([0.0, 0.0, 1.0], 90.0_f32.to_radians(), 60.0);
+        assert!(snap90.is_camera_cut(&base));
+        // 25 m teleport triggers reset.
+        let teleport = make([25.0, 0.0, 0.0], 0.0, 60.0);
+        assert!(teleport.is_camera_cut(&base));
+        // 5 m + 40 deg cut triggers reset.
+        let nearby_cut = make([5.0, 0.0, 0.0], 40.0_f32.to_radians(), 60.0);
+        assert!(nearby_cut.is_camera_cut(&base));
+        // 20 deg FOV snap triggers reset.
+        let fov_jump = make([0.0, 0.0, 0.5], 0.0, 40.0);
+        assert!(fov_jump.is_camera_cut(&base));
     }
 }

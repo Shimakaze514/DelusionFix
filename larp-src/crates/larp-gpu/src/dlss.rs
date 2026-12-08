@@ -292,6 +292,12 @@ pub fn resetting() {
     let asked = asked_for();
     let was = TAKEN.swap(asked, Relaxed);
     if was != asked {
+        clear_cached_feature();
+        if crate::cardmem::low_vram() {
+            crate::skodar::note_frame_reset();
+            crate::mips::trim_under_pressure();
+            crate::heaps::trim_empty_card_heaps();
+        }
         tracing::info!(
             upscaler = name(upscaler_of(asked)),
             scale = f32::from_bits(asked as u32),
@@ -1238,9 +1244,18 @@ pub extern "system" fn destroy_context(context: *mut *mut c_void, _alloc: *const
     if ctx.fsr.is_none()
         && let Some(feature) = ctx.feature.get_mut().unwrap_or_else(|e| e.into_inner()).take()
     {
-        feature.reset_next.store(true, Relaxed);
-        let replaced = CACHED_FEATURE.lock().unwrap_or_else(|e| e.into_inner()).replace(feature);
-        drop(replaced);
+        let current_scale = f32::from_bits(taken() as u32);
+        let feature_scale = feature.render[0] as f32 / feature.output[0].max(1) as f32;
+        let same_scale = (current_scale - feature_scale).abs() <= 0.03;
+        let can_cache = !crate::cardmem::low_vram() || (!crate::cardmem::over_target() && same_scale);
+        if can_cache {
+            feature.reset_next.store(true, Relaxed);
+            let replaced = CACHED_FEATURE.lock().unwrap_or_else(|e| e.into_inner()).replace(feature);
+            drop(replaced);
+        } else {
+            drop(feature);
+            clear_cached_feature();
+        }
     }
     drop(ctx);
     // SAFETY: the title's slot.
@@ -1345,8 +1360,18 @@ fn once_unknown(call: &str, kind: u64) {
     }
 }
 
+/// `NVSDK_NGX_Result_FAIL_OutOfGpuMemory` (`nvsdk_ngx_defs.h`; `0xBAD0_0005`
+/// is `FAIL_InvalidParameter`, which a title can keep returning for a bad
+/// input, so it must not drive the cache/Mip0 cleanup below).
+const NGX_OUT_OF_GPU_MEMORY: u32 = 0xBAD0_000D;
+
 fn once_failed(what: &str, result: u32) {
     FAILED.fetch_add(1, Relaxed);
+    if result == NGX_OUT_OF_GPU_MEMORY {
+        clear_cached_feature();
+        crate::mips::trim_under_pressure();
+        crate::heaps::trim_empty_card_heaps();
+    }
     static SAID: AtomicBool = AtomicBool::new(false);
     if !SAID.swap(true, Relaxed) {
         tracing::error!(

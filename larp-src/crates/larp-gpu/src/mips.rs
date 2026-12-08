@@ -382,6 +382,8 @@ struct Record {
     /// its first title level, shape and texture. None before the first
     /// change is complete.
     shown: Option<(u32, Arc<Shape>, Arc<Hosted>)>,
+    /// The frame in which `shown` was last updated.
+    shown_frame: u64,
     /// The name under which the store has the texture shown, if it is the
     /// store's (the handle is one of its users); whether it holds every
     /// piece of its levels; with [`kept_check`], its pieces' hashes.
@@ -508,15 +510,17 @@ struct Mips {
 static MIPS: Mutex<Option<Mips>> = Mutex::new(None);
 
 fn with_mips<R>(f: impl FnOnce(&mut Mips) -> R) -> R {
-    let (ret, evicted) = {
+    let (ret, evicted, evicted_hosted) = {
         let mut g = MIPS.lock().unwrap_or_else(|e| e.into_inner());
         let m = g.get_or_insert_with(Mips::default);
         let ret = f(m);
         let evicted = std::mem::take(&mut m.store.evicted);
-        (ret, evicted)
+        let evicted_hosted = std::mem::take(&mut m.store.evicted_hosted);
+        (ret, evicted, evicted_hosted)
     };
     // Drop evicted kept textures (and their `Arc<Hosted>` retirements) outside `MIPS`.
     drop(evicted);
+    drop(evicted_hosted);
     ret
 }
 
@@ -645,6 +649,7 @@ pub fn hand_out(range: &Range) -> u64 {
         range: *range,
         key,
         shown: None,
+        shown_frame: 0,
         shown_name: None,
         shown_whole: false,
         shown_hashes: None,
@@ -1463,6 +1468,7 @@ fn complete(store: &mut Store, handle: u64, r: &mut Record, c: Change) {
             store.release(old_name, old);
         }
         r.shown = Some((c.first, shape, hosted));
+        r.shown_frame = crate::frame::current();
         (r.shown_name, r.shown_whole, r.shown_hashes) = (Some(name), true, c.found_hashes);
         return;
     }
@@ -1544,6 +1550,7 @@ fn complete(store: &mut Store, handle: u64, r: &mut Record, c: Change) {
         store.release(old_name, old);
     }
     r.shown = Some((c.first, shape, hosted));
+    r.shown_frame = crate::frame::current();
     (r.shown_name, r.shown_whole, r.shown_hashes) = (indexed, whole, hashes);
 }
 
@@ -1632,6 +1639,8 @@ struct Store {
     looked: u64,
     /// Evicted entries staged to be dropped after releasing `MIPS`.
     evicted: Vec<Stored>,
+    /// Evicted unnamed `Arc<Hosted>` staged to be dropped after releasing `MIPS`.
+    evicted_hosted: Vec<Arc<Hosted>>,
 }
 
 impl Store {
@@ -1770,6 +1779,210 @@ impl Store {
         self.evicted.push(s);
         Some(bytes)
     }
+
+    /// Drops an unkept/active texture from the store immediately without
+    /// moving it into `kept`, when actively shedding Mip 0 under VRAM pressure.
+    fn drop_hosted_now(&mut self, name: Name, hosted: &Arc<Hosted>, frame: u64) -> u64 {
+        let Some(s) = self.by_name.get_mut(&name).filter(|s| Arc::ptr_eq(&s.hosted, hosted)) else {
+            return 0;
+        };
+        s.users = s.users.saturating_sub(1);
+        if s.users > 0 {
+            return 0;
+        }
+        let Some(s) = self.by_name.remove(&name) else {
+            return 0;
+        };
+        let bytes = s.hosted.bytes().unwrap_or(0);
+        self.evicted.push(s);
+        let net_saved = bytes.saturating_sub(bytes / 4);
+        if net_saved > 0 {
+            self.going.push_back((crate::host::started(), frame, net_saved));
+        }
+        net_saved
+    }
+}
+
+static MIP0_EVICTED: AtomicU64 = AtomicU64::new(0);
+static MIP0_EVICTED_BYTES: AtomicU64 = AtomicU64::new(0);
+static EVICT_FRAME: AtomicU64 = AtomicU64::new(u64::MAX);
+
+fn active_mip0_evict_enabled() -> bool {
+    static ASKED: std::sync::OnceLock<Option<bool>> = std::sync::OnceLock::new();
+    let asked = *ASKED.get_or_init(|| match std::env::var("LARP_ACTIVE_MIP0_EVICT").as_deref().map(str::trim) {
+        Ok("1" | "on" | "true") => Some(true),
+        Ok("0" | "off" | "false") => Some(false),
+        _ => None,
+    });
+    asked.unwrap_or_else(crate::cardmem::low_vram)
+}
+
+/// Actively evicts Mip 0 (downshifting `0..N` -> `1..N`) on live streamed
+/// texture handles when VRAM exceeds target and the `kept` cache cannot cover
+/// the deficit. Safe for both `Kind::Whole` and `Kind::InPlace` handles.
+fn evict_active_mip0(m: &mut Mips, f: crate::cardmem::Figures, emergency: bool) -> (u64, u64) {
+    if !active_mip0_evict_enabled() {
+        return (0, 0);
+    }
+    let frame = crate::frame::current();
+    let finished = crate::host::finished();
+    m.store.going.retain(|&(started, at, _)| finished < started || frame < at + GOING_FRAMES);
+    if emergency || f.used >= f.budget {
+        while m.store.drop_oldest(frame).is_some() {}
+    }
+    let going: u64 = m.store.going.iter().map(|g| g.2).sum();
+    let effective_used = f.used.saturating_sub(going);
+    let trigger = if emergency {
+        f.target()
+    } else {
+        f.target().saturating_add(f.reserve() / 2).min(f.budget.saturating_sub(64 << 20))
+    };
+    if effective_used <= trigger {
+        return (0, 0);
+    }
+    let per_call_cap = if emergency { 256 << 20 } else { 48 << 20 };
+    let count_cap = if emergency { 64usize } else { 12usize };
+    let need = effective_used.saturating_sub(f.target()).min(per_call_cap);
+    let min_age = if emergency { 2u64 } else { 30u64 };
+
+    let mut candidates: Vec<(usize, u64, u64, u64)> = Vec::new();
+    for (idx, slot) in m.slots.iter().enumerate() {
+        let Some(r) = &slot.record else { continue };
+        if r.loaded.is_some()
+            || r.range.cpu_read
+            || r.cpu_image.is_some()
+            || !r.changes.is_empty()
+            || r.target != 0
+            || !r.shown_whole
+        {
+            continue;
+        }
+        let Some((0, ref old_shape, ref old_hosted)) = r.shown else { continue };
+        if old_shape.layout().desc.mips < 2 {
+            continue;
+        }
+        let Some(old_bytes) = old_hosted.bytes() else { continue };
+        if old_bytes < (512 << 10) || frame.saturating_sub(r.shown_frame) < min_age {
+            continue;
+        }
+        let handle = handle_of(idx as u32, slot.generation);
+        candidates.push((idx, handle, old_bytes, r.shown_frame));
+    }
+    if candidates.is_empty() {
+        return (0, 0);
+    }
+    candidates.sort_unstable_by(|a, b| (b.2 >> 20).cmp(&(a.2 >> 20)).then_with(|| a.3.cmp(&b.3)));
+
+    let mut evicted_count = 0u64;
+    let mut shed_bytes = 0u64;
+    for (idx, handle, old_bytes, _) in candidates {
+        if evicted_count as usize >= count_cap || shed_bytes >= need {
+            break;
+        }
+        let Some(r) = m.slots.get_mut(idx).and_then(|s| s.record.as_mut()) else { continue };
+        let Some((0, old_shape, old_hosted)) = r.shown.clone() else { continue };
+        let Some(shape1) = crate::texevents::handle_shape(&r.key, 1) else { continue };
+        let name1 = r.range.content.filter(|_| !r.range.cpu_read).map(|c| Name { path: c.path, index: c.index, first: 1 });
+        let layout = shape1.layout();
+        let slices = if layout.desc.dimension == larp_formats::texture::Dimension::Tex3d { 1 } else { layout.slices };
+        let found = name1.and_then(|n| m.store.find(n, &r.key, r.range.texinfo));
+        // Whether every level this demotion copies exists on the texture
+        // shown: asked before a replacement texture is made, so a texture
+        // whose shown shape holds fewer levels costs no allocation (and no
+        // throw-away of one, tens of megabytes, on every submission).
+        if found.is_none() {
+            let mut lacking = false;
+            for level in 1..layout.desc.mips {
+                if (0..slices).any(|slice| subresource(&old_shape, &old_hosted, level, slice).is_none()) {
+                    lacking = true;
+                    break;
+                }
+            }
+            if lacking {
+                continue;
+            }
+        }
+        let (hosted1, found, found_hashes) = match found {
+            Some((h, hashes)) => (h, true, hashes),
+            None => {
+                let Some(h) = Hosted::for_handle(&shape1) else { continue };
+                (h, false, None)
+            }
+        };
+
+        let mut ops = Vec::new();
+        let mut hashes = Hashes::new();
+        if !found {
+            let mut subresources = Vec::new();
+            let mut lacking = 0u32;
+            for level in 1..layout.desc.mips {
+                for slice in 0..slices {
+                    match (subresource(&old_shape, &old_hosted, level, slice), subresource(&shape1, &hosted1, level, slice)) {
+                        (Some(from), Some(to)) => {
+                            subresources.push((from, to));
+                            if let Some(&h) = r.shown_hashes.as_ref().and_then(|hm| hm.get(&(level, slice))) {
+                                hashes.insert((level, slice), h);
+                            }
+                        }
+                        _ => lacking += 1,
+                    }
+                }
+            }
+            if lacking > 0 || subresources.is_empty() {
+                continue;
+            }
+            add(CARD_COPIES, subresources.len() as u64);
+            ops.push(Op::Copy { from: old_hosted.clone(), into: hosted1.clone(), subresources });
+        }
+
+        exchange(handle, r, 1, shape1.clone(), hosted1.clone(), ops);
+        let (indexed, new_hashes) = if found {
+            (name1, found_hashes)
+        } else {
+            let h = kept_check().then(|| Arc::new(hashes));
+            let idx_name = match name1 {
+                Some(n) => m.store.enter(n, r.key, &hosted1, h.clone()).then_some(n),
+                None => None,
+            };
+            (idx_name, h)
+        };
+
+        let est_saved = old_bytes.saturating_sub(old_bytes / 4);
+        if let Some(old_name) = r.shown_name {
+            m.store.drop_hosted_now(old_name, &old_hosted, frame);
+        } else {
+            m.store.evicted_hosted.push(old_hosted);
+            m.store.going.push_back((crate::host::started(), frame, est_saved));
+        }
+
+        // The handle shows level 1 from now on. Level 0 comes back through the
+        // title's own `set_levels(handle, 0)` (a band change or a re-stream),
+        // which re-opens the handle from the store; `target` stays 1 so this
+        // handle is not chosen again while it waits for that.
+        r.target = 1;
+        r.shown = Some((1, shape1, hosted1));
+        r.shown_frame = frame;
+        (r.shown_name, r.shown_hashes) = (indexed, new_hashes);
+
+        evicted_count += 1;
+        shed_bytes += est_saved;
+    }
+    if evicted_count > 0 {
+        MIP0_EVICTED.fetch_add(evicted_count, Relaxed);
+        MIP0_EVICTED_BYTES.fetch_add(shed_bytes, Relaxed);
+        static SAID_FIRST: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+        if emergency || !SAID_FIRST.swap(true, Relaxed) {
+            tracing::info!(
+                evicted = evicted_count,
+                saved_mb = shed_bytes >> 20,
+                emergency,
+                used_mb = f.used >> 20,
+                target_mb = f.target() >> 20,
+                "mip handles: actively evicted Mip 0 from live textures to relieve VRAM pressure"
+            );
+        }
+    }
+    (evicted_count, shed_bytes)
 }
 
 /// The community larp 1.2 cap follows the effective device budget.
@@ -1803,10 +2016,32 @@ pub(crate) fn kept_bytes_now() -> Option<u64> {
 /// The store's look at the card's memory once a submission
 /// (`Host::mips_send`).
 pub(crate) fn submission() {
-    if KEPT_COUNT.load(Relaxed) == 0 || TRIM_FRAME.load(Relaxed) == crate::frame::current() {
+    let frame = crate::frame::current();
+    let has_kept = KEPT_COUNT.load(Relaxed) > 0;
+    let can_evict = active_mip0_evict_enabled() && crate::cardmem::over_target();
+    if (!has_kept || TRIM_FRAME.load(Relaxed) == frame) && (!can_evict || EVICT_FRAME.load(Relaxed) == frame) {
         return;
     }
-    with_mips(|m| m.store.trim());
+    with_mips(|m| {
+        if has_kept {
+            m.store.trim();
+        }
+        if can_evict && EVICT_FRAME.swap(frame, Relaxed) != frame
+            && let Some(f) = crate::cardmem::figures()
+        {
+            evict_active_mip0(m, f, false);
+        }
+    });
+}
+
+/// Immediately trims kept textures and actively sheds Mip 0 under VRAM
+/// exhaustion / frame resets (`dlss`, `skodar`).
+pub(crate) fn trim_under_pressure() {
+    let Some(f) = crate::cardmem::figures() else { return };
+    with_mips(|m| {
+        m.store.trim();
+        evict_active_mip0(m, f, true);
+    });
 }
 
 /// Diagnostics builds with `LARP_KEPT_CHECK=1` (read once): a change
@@ -1954,6 +2189,7 @@ pub fn hand_out_loaded(l: &Loaded) -> u64 {
         range,
         key,
         shown: None,
+        shown_frame: 0,
         shown_name: None,
         shown_whole: false,
         shown_hashes: None,
@@ -1989,6 +2225,7 @@ pub fn hand_out_loaded(l: &Loaded) -> u64 {
             ops.extend(d.upload);
             ops.push(Op::Shows { handle: 0, hosted: hosted.clone() });
             record.shown = Some((0, shape.clone(), hosted.clone()));
+            record.shown_frame = crate::frame::current();
         }
         _ => premise(PLACE, || {
             format!(

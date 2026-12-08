@@ -139,6 +139,47 @@ static SHOWN: AtomicU32 = AtomicU32::new(0);
 static STATUS: AtomicU32 = AtomicU32::new(0);
 /// Presents with frame generation on, since the start.
 static PRESENTS_ON: AtomicU64 = AtomicU64::new(0);
+/// Set on title frame resets so the presenting thread drops retained DLSS-G
+/// resources before reallocating on low-VRAM / pressured GPUs.
+static DROP_RETAINED: AtomicBool = AtomicBool::new(false);
+/// Monotonic ms deadline for pausing DLSS-G after `RESULT_WARN_OUT_OF_VRAM`
+/// while card memory is at/above budget.
+static OOM_BACKOFF_UNTIL_MS: AtomicU64 = AtomicU64::new(0);
+/// How long the next pause after `RESULT_WARN_OUT_OF_VRAM` lasts; doubled up
+/// to a minute while the card stays over budget, back to the base after a
+/// switch that succeeds.
+static OOM_BACKOFF_MS: AtomicU64 = AtomicU64::new(5_000);
+
+/// The pause to take after `RESULT_WARN_OUT_OF_VRAM`: the current window, with
+/// the next one doubled up to a minute, so a card that stays full is retried
+/// less and less instead of every couple of seconds.
+fn plan_oom_backoff() -> u64 {
+    let wait = OOM_BACKOFF_MS.load(Relaxed).clamp(5_000, 60_000);
+    OOM_BACKOFF_MS.store((wait * 2).min(60_000), Relaxed);
+    wait
+}
+static OOM_WARNED: AtomicBool = AtomicBool::new(false);
+
+fn monotonic_ms() -> u64 {
+    static T0: OnceLock<std::time::Instant> = OnceLock::new();
+    T0.get_or_init(std::time::Instant::now).elapsed().as_millis() as u64 + 1
+}
+
+/// Signals the presenting thread to drop Streamline's retained FG buffers
+/// across a title frame reset on low-VRAM / over-target GPUs.
+pub(crate) fn note_frame_reset() {
+    if crate::cardmem::low_vram() || crate::cardmem::over_target() {
+        DROP_RETAINED.store(true, Release);
+    }
+}
+
+fn retain_when_off_flag(on: bool) -> u32 {
+    if on || (!crate::cardmem::low_vram() && !crate::cardmem::over_target()) {
+        abi::DLSSG_RETAIN_RESOURCES_WHEN_OFF
+    } else {
+        0
+    }
+}
 
 macro_rules! once {
     ($level:ident, $($arg:tt)*) => {{
@@ -720,8 +761,30 @@ pub(crate) fn present(number: u64, frame: Option<&Frame>, size: [u32; 2], buffer
     };
     let viewport = abi::ViewportHandle::new(VIEWPORT);
     let mut given = given();
+    let mut dropped_retained = false;
+    if DROP_RETAINED.swap(false, AcqRel) && given.on {
+        let mut off = abi::DlssgOptions::new(abi::DLSSG_OFF);
+        off.flags = 0;
+        off.num_back_buffers = buffers;
+        off.color_width = size[0];
+        off.color_height = size[1];
+        off.on_error_callback = Some(present_error);
+        off.num_frames_to_generate = 1;
+        // SAFETY: filled options for the viewport, on the presenting thread.
+        unsafe { (functions.dlssg_set_options)(&viewport, &off) };
+        given.on = false;
+        given.count = 0;
+        SHOWN.store(0, Relaxed);
+        dropped_retained = true;
+    }
+    let backoff_until = OOM_BACKOFF_UNTIL_MS.load(Relaxed);
+    let in_oom_backoff = backoff_until != 0 && monotonic_ms() < backoff_until;
+    if !in_oom_backoff && backoff_until != 0 {
+        OOM_BACKOFF_UNTIL_MS.store(0, Relaxed);
+        OOM_WARNED.store(false, Relaxed);
+    }
     let tagged = match frame {
-        Some(f) if count > 0 => {
+        Some(f) if count > 0 && !in_oom_backoff => {
             let constants = constants(f);
             // SAFETY: constants for this frame and viewport.
             let code = unsafe { (sl.set_constants)(&constants, token, &viewport) };
@@ -773,11 +836,11 @@ pub(crate) fn present(number: u64, frame: Option<&Frame>, size: [u32; 2], buffer
             false
         }
     };
-    let on = tagged && count > 0;
+    let on = tagged && count > 0 && !in_oom_backoff && !dropped_retained;
     let wanted = if on { count } else { 0 };
     if on != given.on || wanted != given.count {
         let mut options = abi::DlssgOptions::new(if on { abi::DLSSG_ON } else { abi::DLSSG_OFF });
-        options.flags = abi::DLSSG_RETAIN_RESOURCES_WHEN_OFF;
+        options.flags = retain_when_off_flag(on);
         options.num_back_buffers = buffers;
         options.color_width = size[0];
         options.color_height = size[1];
@@ -794,6 +857,34 @@ pub(crate) fn present(number: u64, frame: Option<&Frame>, size: [u32; 2], buffer
         }
         // SAFETY: filled options for the viewport, on the presenting thread.
         let code = unsafe { (functions.dlssg_set_options)(&viewport, &options) };
+        if on
+            && code == abi::RESULT_WARN_OUT_OF_VRAM
+            && crate::cardmem::figures().is_some_and(|f| f.used >= f.budget)
+        {
+            crate::mips::trim_under_pressure();
+            crate::heaps::trim_empty_card_heaps();
+            let mut off = abi::DlssgOptions::new(abi::DLSSG_OFF);
+            off.flags = 0;
+            off.num_back_buffers = buffers;
+            off.color_width = size[0];
+            off.color_height = size[1];
+            off.on_error_callback = Some(present_error);
+            off.num_frames_to_generate = 1;
+            // SAFETY: filled options for the viewport, on the presenting thread.
+            unsafe { (functions.dlssg_set_options)(&viewport, &off) };
+            given.on = false;
+            given.count = 0;
+            SHOWN.store(0, Relaxed);
+            OOM_BACKOFF_UNTIL_MS.store(monotonic_ms() + plan_oom_backoff(), Relaxed);
+            if !OOM_WARNED.swap(true, Relaxed) {
+                tracing::warn!(
+                    code,
+                    result = abi::result_name(code),
+                    "Streamline frame generation paused due to VRAM exhaustion; will retry when the pause ends"
+                );
+            }
+            return false;
+        }
         tracing::info!(
             on,
             generated_each = if on { options.num_frames_to_generate } else { 0 },
@@ -801,6 +892,10 @@ pub(crate) fn present(number: u64, frame: Option<&Frame>, size: [u32; 2], buffer
             result = abi::result_name(code),
             "Streamline frame generation switched"
         );
+        if on && code == abi::RESULT_OK {
+            // A switch that went through: the pause is back to its base.
+            OOM_BACKOFF_MS.store(5_000, Relaxed);
+        }
         if code == abi::RESULT_OK || code == abi::RESULT_WARN_OUT_OF_VRAM {
             given.on = on;
             given.count = wanted;

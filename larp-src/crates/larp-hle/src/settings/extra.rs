@@ -71,7 +71,19 @@ pub(super) const STARTS: &[Start] = &[
     Start {
         key: "stream_budget",
         store: Store::Menu,
-        values: &[("", "menu.value.default"), ("2000", "2000 MB"), ("3000", "3000 MB"), ("4000", "4000 MB"), ("5000", "5000 MB"), ("6000", "6000 MB")],
+        values: &[
+            ("", "menu.value.default"),
+            ("2000", "2000 MB"),
+            ("2560", "2560 MB"),
+            ("2600", "2600 MB"),
+            ("3000", "3000 MB"),
+            ("3072", "3072 MB"),
+            ("3500", "3500 MB"),
+            ("4000", "4000 MB"),
+            ("4096", "4096 MB"),
+            ("5000", "5000 MB"),
+            ("6000", "6000 MB"),
+        ],
         first: Some("--stream-budget"),
     },
     Start {

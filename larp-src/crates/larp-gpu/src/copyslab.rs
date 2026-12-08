@@ -525,6 +525,7 @@ fn worker() {
             }
             *woken = false;
         }
+        card_turn(s);
         for i in 0..CLASSES {
             // Zero what was given back.
             let dirty = std::mem::take(&mut s.classes[i].lock().unwrap_or_else(|e| e.into_inner()).dirty);
@@ -556,7 +557,9 @@ fn worker() {
                 make_heap(s, i);
             }
         }
-        card_turn(s);
+        if s.card_low_since.iter().any(|ts| ts.load(Relaxed) != 0) {
+            card_turn(s);
+        }
     }
 }
 
@@ -590,12 +593,18 @@ fn card_low(s: &Slabs, i: usize) {
     nudge(s);
 }
 
-/// `LARP_COPY_SLABS_CARD_MB` (default 1024, or 256 on 8-12 GB cards, 16-4096):
+/// `LARP_COPY_SLABS_CARD_MB` (default 1024, 256 on 10-12 GB cards, 128 on <= 8 GiB cards; 16-4096):
 /// the card heaps' bytes at most, pieces in use and in stock together.
 fn card_bound() -> u64 {
     static B: OnceLock<u64> = OnceLock::new();
     *B.get_or_init(|| {
-        let default = if crate::cardmem::low_vram() { 256 } else { 1024 };
+        let default = if crate::cardmem::figures().is_some_and(|f| f.budget <= (8 << 30)) {
+            128
+        } else if crate::cardmem::low_vram() {
+            256
+        } else {
+            1024
+        };
         std::env::var("LARP_COPY_SLABS_CARD_MB")
             .ok()
             .and_then(|v| v.trim().parse::<u64>().ok())
@@ -626,9 +635,11 @@ fn card_turn(s: &Slabs) {
             crate::host::retire(Back { piece: Some(p), class: i, started: crate::host::started(), on_card: true });
         }
         if !s.card_wanted[i].load(Relaxed) {
+            s.card_low_since[i].store(0, Relaxed);
             continue;
         }
         if i != 0 && s.card_asks[i].load(Relaxed) < CARD_RARE_ASKS {
+            s.card_low_since[i].store(0, Relaxed);
             continue;
         }
         for _ in 0..CARD_HEAPS_A_TURN {
