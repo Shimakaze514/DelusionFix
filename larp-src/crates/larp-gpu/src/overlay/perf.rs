@@ -293,13 +293,6 @@ mod sampler {
             // The title's frames: the last second's rate, large, and its
             // frame time; after the rate, in brackets, what the swap chain
             // was given while frame generation runs.
-            let each = crate::dlssfg::generated_each();
-            let shown = match (self.presents.front(), self.presents.back()) {
-                (Some(&(t0, c0)), Some(&(t1, c1))) if each > 0 && t1 > t0 => {
-                    Some((c1 - c0) as f64 / t1.duration_since(t0).as_secs_f64())
-                }
-                _ => None,
-            };
             let (mut n, mut sum) = (0u32, 0.0f32);
             for &ms in self.times.iter().rev() {
                 if sum >= RATE_OVER_MS {
@@ -307,6 +300,19 @@ mod sampler {
                 }
                 (n, sum) = (n + 1, sum + ms);
             }
+            let shown = if crate::slfg::live() {
+                // Streamline presents the generated frames itself: the title's rate times them.
+                let per = crate::slfg::shown_per_frame();
+                (per > 1 && n > 0).then(|| f64::from(n) * 1000.0 / f64::from(sum) * f64::from(per))
+            } else {
+                let each = crate::dlssfg::generated_each();
+                match (self.presents.front(), self.presents.back()) {
+                    (Some(&(t0, c0)), Some(&(t1, c1))) if each > 0 && t1 > t0 => {
+                        Some((c1 - c0) as f64 / t1.duration_since(t0).as_secs_f64())
+                    }
+                    _ => None,
+                }
+            };
             let longest = self.times.iter().copied().fold(0.0f32, f32::max);
             let mut head = Vec::new();
             if n > 0 {
