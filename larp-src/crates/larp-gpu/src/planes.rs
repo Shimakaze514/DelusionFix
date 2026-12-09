@@ -373,9 +373,53 @@ fn aspect_viewport_for(buf: [u32; 2], win: [u32; 2]) -> Option<D3D12_VIEWPORT> {
     })
 }
 
-pub(crate) fn aspect_viewport(buf: [u32; 2]) -> Option<D3D12_VIEWPORT> {
+fn stretch() -> bool {
     static STRETCH: OnceLock<bool> = OnceLock::new();
-    if *STRETCH.get_or_init(|| std::env::var("LARP_STRETCH").is_ok_and(|v| v.trim() == "1")) {
+    *STRETCH.get_or_init(|| std::env::var("LARP_STRETCH").is_ok_and(|v| v.trim() == "1"))
+}
+
+/// Where a picture of size `buf` shows in a window of client size `client`, as
+/// `[left, top, width, height]` shares of it: all of it, or what the bars of
+/// [`aspect_viewport`] leave.
+pub fn picture_area(client: [u32; 2], buf: (u32, u32)) -> [f32; 4] {
+    picture_area_for(client, buf, stretch())
+}
+
+fn picture_area_for(client: [u32; 2], buf: (u32, u32), stretch: bool) -> [f32; 4] {
+    let (bw, bh) = (buf.0 as f32, buf.1 as f32);
+    match (!stretch).then(|| aspect_viewport_for([buf.0, buf.1], client)).flatten() {
+        Some(v) => [v.TopLeftX / bw, v.TopLeftY / bh, v.Width / bw, v.Height / bh],
+        None => [0.0, 0.0, 1.0, 1.0],
+    }
+}
+
+/// Where the title's interface shows in that window with a native `output`:
+/// the picture and, in it, the centred 16:9 when the title lays its interface
+/// out on a 16:9 `stage`.
+pub fn interface_area(client: [u32; 2], output: (u32, u32), stage: (u32, u32)) -> [f32; 4] {
+    interface_area_for(client, output, stage, stretch())
+}
+
+fn interface_area_for(client: [u32; 2], output: (u32, u32), stage: (u32, u32), stretch: bool) -> [f32; 4] {
+    let mut area = picture_area_for(client, output, stretch);
+    if output.1 == 0 || u64::from(stage.0) * 9 != u64::from(stage.1) * 16 {
+        return area;
+    }
+    // The 16:9 interface's width over the output's: under 1 on ultrawide
+    // (bars beside it), over 1 on 16:10 (bars above and below).
+    let share = output.1 as f32 * 16.0 / 9.0 / output.0 as f32;
+    if share < 1.0 {
+        area[0] += area[2] * (1.0 - share) * 0.5;
+        area[2] *= share;
+    } else if share > 1.0 {
+        area[1] += area[3] * (1.0 - 1.0 / share) * 0.5;
+        area[3] /= share;
+    }
+    area
+}
+
+pub(crate) fn aspect_viewport(buf: [u32; 2]) -> Option<D3D12_VIEWPORT> {
+    if stretch() {
         return None;
     }
     let win = crate::host::shown_client_size()?;
@@ -508,6 +552,38 @@ fn record_draw(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn near(a: [f32; 4], b: [f32; 4]) -> bool {
+        a.iter().zip(b).all(|(a, b)| (a - b).abs() < 1e-5)
+    }
+
+    #[test]
+    fn the_interface_area_of_a_native_output() {
+        let centred = (3840, 2160);
+        // 32:9 and 21:9, a 16:9 stage: the middle 2560 of 5120 and of 3440.
+        assert!(near(interface_area_for([5120, 1440], (5120, 1440), centred, false), [0.25, 0.0, 0.5, 1.0]));
+        assert!(near(
+            interface_area_for([3440, 1440], (3440, 1440), centred, false),
+            [440.0 / 3440.0, 0.0, 2560.0 / 3440.0, 1.0]
+        ));
+        // Screen edges: the stage has the output's aspect.
+        assert!(near(interface_area_for([5120, 1440], (5120, 1440), (7680, 2160), false), [0.0, 0.0, 1.0, 1.0]));
+        assert!(near(interface_area_for([3440, 1440], (3440, 1440), (5160, 2160), false), [0.0, 0.0, 1.0, 1.0]));
+        // 16:10: bars above and below.
+        assert!(near(interface_area_for([1920, 1200], (1920, 1200), centred, false), [0.0, 0.05, 1.0, 0.9]));
+        // 16:9 is the whole window.
+        assert!(near(interface_area_for([2560, 1440], (2560, 1440), centred, false), [0.0, 0.0, 1.0, 1.0]));
+        // A 21:9 picture with bars in a 32:9 window.
+        assert!(near(interface_area_for([5120, 1440], (3440, 1440), centred, false), [0.25, 0.0, 0.5, 1.0]));
+    }
+
+    #[test]
+    fn the_picture_area_leaves_out_the_bars() {
+        let buf = (3840, 2160);
+        assert!(near(picture_area_for([5120, 1440], buf, false), [0.25, 0.0, 0.5, 1.0]));
+        assert!(near(picture_area_for([1920, 1200], buf, false), [0.0, 0.05, 1.0, 0.9]));
+        assert!(near(picture_area_for([5120, 1440], buf, true), [0.0, 0.0, 1.0, 1.0]));
+    }
 
     #[test]
     fn both_plane_pixel_shaders_compile() {
