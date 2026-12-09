@@ -381,6 +381,9 @@ pub(crate) struct State {
     /// descriptors since.
     target_views: Vec<crate::descriptor::RtvRecord>,
     depth_view: Option<crate::descriptor::RtvRecord>,
+    target_bounds: Option<(i32, i32)>,
+    marker_label: Option<crate::world_marker::LabelAnchor>,
+    projected_prompt: Option<(usize, crate::world_marker::ProjectedPrompt)>,
     viewports: Vec<D3D12_VIEWPORT>,
     scissors: Vec<RECT>,
     blend: Option<[f32; 4]>,
@@ -2056,6 +2059,9 @@ impl State {
             targets_set,
             target_views,
             depth_view,
+            target_bounds,
+            marker_label,
+            projected_prompt,
             viewports,
             scissors,
             blend,
@@ -2115,6 +2121,9 @@ impl State {
         *targets_set = false;
         target_views.reuse();
         *depth_view = None;
+        *target_bounds = None;
+        *marker_label = None;
+        *projected_prompt = None;
         viewports.reuse();
         scissors.reuse();
         *blend = None;
@@ -2422,6 +2431,9 @@ impl State {
 
     /// Render targets and depth, set on the host list at once.
     pub(crate) fn set_targets(&mut self, list: &HostList, handles: &[u64], depth: u64) {
+        self.target_bounds = None;
+        self.marker_label = None;
+        self.projected_prompt = None;
         if crate::host::host().is_none() {
             return;
         }
@@ -2438,6 +2450,14 @@ impl State {
                     "render target: no recorded view"
                 ),
             }
+        }
+        if crate::world_marker::enabled()
+            && let [record] = self.target_views.as_slice()
+            && let Some(texture) = crate::resource::host_resource(record.resource)
+        {
+            // SAFETY: the target has a live host resource.
+            let desc = unsafe { texture.GetDesc() };
+            self.target_bounds = Some((desc.Width as i32, desc.Height as i32));
         }
         self.depth_view = crate::descriptor::dsv_record(depth);
         if self.depth_view.is_some_and(|record| crate::resource::depth_and_unordered(record.resource)) {
@@ -6179,6 +6199,8 @@ impl State {
         first: u32,
         first_instance: u32,
     ) {
+        self.marker_label = None;
+        self.projected_prompt = None;
         if self.masked_out() {
             return;
         }
@@ -6470,6 +6492,120 @@ impl State {
         true
     }
 
+    fn bind_world_markers(
+        &self,
+        list: &HostList,
+    ) -> Option<(
+        D3D12_CPU_DESCRIPTOR_HANDLE,
+        Option<D3D12_CPU_DESCRIPTOR_HANDLE>,
+    )> {
+        let host = crate::host::host()?;
+        let [record] = self.target_views.as_slice() else {
+            return None;
+        };
+        let overlay = crate::resource::host_resource(record.resource)?;
+        let markers = crate::world_marker::target(host, overlay)?;
+        list.keep(&markers);
+        let original = host.rtv(0, Some(overlay), record.desc().as_ref());
+        let marker_rtv = host.rtv(1, Some(&markers), record.desc().as_ref());
+        let depth = self.depth_view.and_then(|d| {
+            let resource = crate::resource::host_resource(d.resource)?;
+            Some(host.dsv(resource, d.depth_desc().as_ref()))
+        });
+        // SAFETY: the layer has the overlay's dimensions and compatible RTV format.
+        unsafe {
+            list.list.OMSetRenderTargets(
+                1,
+                Some(&marker_rtv),
+                false,
+                depth.as_ref().map(std::ptr::from_ref),
+            )
+        };
+        Some((original, depth))
+    }
+
+    fn world_marker_viewport(
+        &self,
+        pipeline: &crate::pipeline::host::HostPipeline,
+        previous: Option<crate::world_marker::LabelAnchor>,
+    ) -> Option<(D3D12_VIEWPORT, Option<crate::world_marker::LabelAnchor>)> {
+        let [viewport] = self.viewports.as_slice() else {
+            return None;
+        };
+        let shaders = pipeline
+            .stages
+            .iter()
+            .map(|stage| stage.shader.hash.as_str());
+        let (table_offset, bytes, label_binding) = crate::world_marker::anchor_constant(shaders)?;
+        // Word 11 is the clip-space x of the affine transform's origin.
+        let x = f32::from_le_bytes(self.ui_constant::<4>(table_offset, bytes, 11 * 4)?);
+        let label = label_binding.and_then(|(offset, starts_label)| {
+            if !starts_label && previous.is_none() {
+                return None;
+            }
+            let depth = self.ui_constant::<32>(offset, 32, 0)?;
+            if starts_label {
+                Some(crate::world_marker::LabelAnchor::for_batch(
+                    previous, depth, x,
+                ))
+            } else {
+                crate::world_marker::LabelAnchor::matching(previous, &depth)
+            }
+        });
+        let x = label.map_or(x, |label| label.x);
+        let (width, _) = crate::world_marker::canvas_size();
+        Some((crate::world_marker::fit_sprite(*viewport, x, width)?, label))
+    }
+
+    fn projected_prompt_viewport(
+        &mut self,
+        pipeline: &crate::pipeline::host::HostPipeline,
+        previous: Option<(usize, crate::world_marker::ProjectedPrompt)>,
+    ) -> Option<D3D12_VIEWPORT> {
+        let [viewport] = self.viewports.as_slice() else {
+            return None;
+        };
+        let &[target] = self.targets.as_slice() else {
+            return None;
+        };
+        let (batch, offset, bytes) = crate::world_marker::PromptBatch::binding(pipeline)?;
+        let origin = self.prompt_origin(offset, bytes)?;
+        let previous = previous
+            .filter(|&(surface, _)| surface == target)
+            .map(|(_, state)| state);
+        let canvas = crate::world_marker::canvas_size();
+        let (prompt, anchor) =
+            crate::world_marker::ProjectedPrompt::advance(previous, batch, origin, canvas)?;
+        self.projected_prompt = Some((target, prompt));
+        crate::world_marker::fit_sprite(*viewport, anchor?, canvas.0)
+    }
+
+    fn prompt_origin(&self, offset: u64, bytes: u32) -> Option<[f32; 2]> {
+        let translation = self.ui_constant::<20>(offset, bytes, 11 * 4)?;
+        Some([
+            f32::from_le_bytes(translation[..4].try_into().unwrap()),
+            f32::from_le_bytes(translation[16..].try_into().unwrap()),
+        ])
+    }
+
+    fn ui_constant<const N: usize>(&self, offset: u64, bytes: u32, start: u64) -> Option<[u8; N]> {
+        let Root::Table(table) = self.roots_ref(false).first()? else {
+            return None;
+        };
+        let View::Constant(address, size) = crate::descriptor::view(table.checked_add(offset)?)?
+        else {
+            return None;
+        };
+        let mut data = [0; N];
+        if size != bytes
+            || start.checked_add(N as u64)? > u64::from(size)
+            || !crate::host::read_into(address.checked_add(start)? as *const u8, &mut data)
+        {
+            return None;
+        }
+        Some(data)
+    }
+
     pub(crate) fn draw_indexed(
         &mut self,
         list: &HostList,
@@ -6479,6 +6615,8 @@ impl State {
         base: i32,
         first_instance: u32,
     ) {
+        let previous_label = self.marker_label.take();
+        let previous_prompt = self.projected_prompt.take();
         if self.masked_out() {
             return;
         }
@@ -6507,9 +6645,46 @@ impl State {
             let recorded = self.record_before(list, false, || {
                 format!("indexed {indices}x{instances} from {first} base {base} instance {first_instance}")
             });
-            let hud = self.hud_viewport();
-            if let Some(viewport) = hud {
-                self.set_hud_scissors(list, viewport);
+            let (marker_targets, viewport) = if crate::world_marker::enabled() {
+                let pipeline = crate::pipeline::host_pipeline(self.pipeline as This);
+                let world_layer = self.target_bounds == Some(crate::world_marker::canvas_size());
+                let depth_marker =
+                    world_layer && pipeline.is_some_and(crate::world_marker::draws_marker);
+                let projected_viewport = if world_layer && (depth_marker || previous_prompt.is_some()) {
+                    pipeline.and_then(|p| self.projected_prompt_viewport(p, previous_prompt))
+                } else {
+                    None
+                };
+                let marker_targets = (depth_marker || projected_viewport.is_some())
+                    .then(|| self.bind_world_markers(list))
+                    .flatten();
+                let marker_viewport = marker_targets.and_then(|_| {
+                    projected_viewport
+                        .map(|viewport| (viewport, None))
+                        .or_else(|| self.world_marker_viewport(pipeline?, previous_label))
+                });
+                let viewport = if let Some((viewport, label)) = marker_viewport {
+                    self.marker_label = label;
+                    #[cfg(feature = "diagnostics")]
+                    list.note_op(|| {
+                        format!(
+                            "world marker viewport x={} width={}",
+                            viewport.TopLeftX, viewport.Width
+                        )
+                    });
+                    Some(viewport)
+                } else {
+                    None
+                };
+                (marker_targets, viewport)
+            } else {
+                (None, None)
+            };
+            let radar = if marker_targets.is_none() && viewport.is_none() { self.hud_viewport() } else { None };
+            if let Some(radar) = radar {
+                self.set_hud_scissors(list, radar);
+            }
+            if let Some(viewport) = viewport.or(radar) {
                 viewports(list, &[viewport]);
             }
             // SAFETY: an open list with everything set.
@@ -6517,8 +6692,21 @@ impl State {
                 list.list
                     .DrawIndexedInstanced(indices, instances, first, base, first_instance)
             };
-            if hud.is_some() {
+            if let Some((original, depth)) = marker_targets {
+                // SAFETY: views this thread made for this draw; nothing since wrote their slots.
+                unsafe {
+                    list.list.OMSetRenderTargets(
+                        1,
+                        Some(&original),
+                        false,
+                        depth.as_ref().map(std::ptr::from_ref),
+                    )
+                };
+            }
+            if radar.is_some() {
                 scissors(list, &self.scissors);
+            }
+            if viewport.is_some() || radar.is_some() {
                 viewports(list, &self.viewports);
             }
             #[cfg(feature = "diagnostics")]

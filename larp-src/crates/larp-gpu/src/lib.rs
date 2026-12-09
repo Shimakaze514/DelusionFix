@@ -53,6 +53,7 @@ mod copyslab;
 pub mod dlss;
 pub mod dlssfg;
 mod drivercache;
+mod world_marker;
 mod memwatch;
 mod residency;
 mod gbuffer;

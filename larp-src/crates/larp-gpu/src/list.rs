@@ -1732,6 +1732,7 @@ extern "system" fn clear_rtv(
     unsafe {
         uses(list, record.resource, RENDER_TARGET);
         list.list.ClearRenderTargetView(rtv, color, rects);
+        crate::world_marker::clear(host, list, texture, rects);
     }
 }
 

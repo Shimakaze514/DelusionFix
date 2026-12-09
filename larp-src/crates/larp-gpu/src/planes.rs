@@ -437,7 +437,19 @@ pub(crate) fn record(
     blend: bool,
 ) -> bool {
     let paint = if blend { Paint::Overlay } else { Paint::Video };
-    record_draw(host, list, back, size, format, (plane, viewed), None, paint)
+    record_draw(host, list, back, size, format, (plane, viewed), None, paint, true)
+}
+
+pub(crate) fn record_markers(
+    host: &crate::host::Host,
+    list: &ID3D12GraphicsCommandList,
+    back: &ID3D12Resource,
+    size: [u32; 2],
+    format: DXGI_FORMAT,
+    plane: &ID3D12Resource,
+    viewed: DXGI_FORMAT,
+) -> bool {
+    record_draw(host, list, back, size, format, (plane, viewed), None, Paint::Overlay, false)
 }
 
 type Surface<'a> = (&'a ID3D12Resource, DXGI_FORMAT);
@@ -457,10 +469,11 @@ pub(crate) fn record_composite(
     if !*ON.get_or_init(|| std::env::var_os("LARP_PLANE_COMPOSITE").is_none_or(|v| v != "0"))
         || !matches!(format, DXGI_FORMAT_R8G8B8A8_UNORM | DXGI_FORMAT_B8G8R8A8_UNORM | DXGI_FORMAT_R10G10B10A2_UNORM)
         || (u64::from(size[0]) * 9 != u64::from(size[1]) * 16 && fit_ui_aspect(size, ui.0))
+        || (crate::world_marker::enabled() && crate::world_marker::layer(ui.0).is_some())
     {
         return false;
     }
-    record_draw(host, list, back, size, format, video, Some(ui), Paint::Composite)
+    record_draw(host, list, back, size, format, video, Some(ui), Paint::Composite, false)
 }
 
 fn fit_ui_aspect(size: [u32; 2], ui: &ID3D12Resource) -> bool {
@@ -481,6 +494,7 @@ fn record_draw(
     video: Surface<'_>,
     ui: Option<Surface<'_>>,
     paint: Paint,
+    fit_aspect: bool,
 ) -> bool {
     let Some(pass) = pass(&host.device) else { return false };
     let Some(root) = pass.root(&host.device, paint) else { return false };
@@ -532,7 +546,7 @@ fn record_draw(
             MinDepth: 0.0,
             MaxDepth: 1.0,
         });
-        if blend && fit_ui_aspect(size, video.0) {
+        if blend && fit_aspect && fit_ui_aspect(size, video.0) {
             let width = vp.Width * (size[1] as f32 * 16.0 / 9.0) / size[0] as f32;
             vp.TopLeftX += (vp.Width - width) * 0.5;
             vp.Width = width;

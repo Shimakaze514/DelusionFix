@@ -1031,16 +1031,25 @@ struct OwnList {
     sent: u64,
 }
 
+/// Our copy of a plane the title lays over its picture, the format it is
+/// read in, and our copy of its world-marker layer, if it has one.
+struct OverlayCopy {
+    texture: ID3D12Resource,
+    format: DXGI_FORMAT,
+    markers: Option<ID3D12Resource>,
+}
+
 /// The pictures of ours a frame goes through: the title's own, kept until
 /// it is shown, and the generated ones; and our copies of the planes the
-/// title lays over its picture, each with the format it is read in.
+/// title lays over its picture.
 struct Pictures {
     kept: ID3D12Resource,
     generated: Vec<ID3D12Resource>,
-    over: Vec<(ID3D12Resource, DXGI_FORMAT)>,
+    over: Vec<OverlayCopy>,
     made_for: (u32, u32, i32),
-    /// Width, height and format of each of the title's planes over it.
-    over_for: Vec<(u64, u32, i32)>,
+    /// Width, height and format of each of the title's planes over it, and
+    /// whether it has a world-marker layer.
+    over_for: Vec<((u64, u32, i32), bool)>,
 }
 
 /// What a generator's feature is made for: one is made again when any of
@@ -1363,8 +1372,8 @@ impl Presenting {
                     to(&mut state, D3D12_RESOURCE_STATE_RENDER_TARGET);
                     let viewed = DXGI_FORMAT(pictures.made_for.2);
                     let composed = !whole && match &pictures.over[..] {
-                        [(ui, ui_format)] => crate::planes::record_composite(
-                            host, list, &back, size, format, (source, viewed), (ui, *ui_format),
+                        [ui] if ui.markers.is_none() => crate::planes::record_composite(
+                            host, list, &back, size, format, (source, viewed), (&ui.texture, ui.format),
                         ),
                         _ => false,
                     };
@@ -1372,8 +1381,11 @@ impl Presenting {
                         if !whole {
                             crate::planes::record(host, list, &back, size, format, source, viewed, false);
                         }
-                        for (plane, viewed) in &pictures.over {
-                            crate::planes::record(host, list, &back, size, format, plane, *viewed, true);
+                        for plane in &pictures.over {
+                            if let Some(markers) = &plane.markers {
+                                crate::planes::record_markers(host, list, &back, size, format, markers, plane.format);
+                            }
+                            crate::planes::record(host, list, &back, size, format, &plane.texture, plane.format, true);
                         }
                     }
                 }
@@ -1433,9 +1445,19 @@ impl Presenting {
 
     /// Our pictures for a frame of this size and format, with `count`
     /// generated ones, and our copies for the planes `over` it.
-    fn pictures_for(&mut self, size: [u32; 2], format: DXGI_FORMAT, count: usize, over: &[Over]) -> Option<Arc<Pictures>> {
+    fn pictures_for(
+        &mut self,
+        size: [u32; 2],
+        format: DXGI_FORMAT,
+        count: usize,
+        over: &[Over],
+        markers: &[Option<ID3D12Resource>],
+    ) -> Option<Arc<Pictures>> {
         let key = (size[0], size[1], format.0);
-        let (over_descs, over_for): (Vec<_>, Vec<_>) = over.iter().map(|plane| describe(&plane.0.texture)).unzip();
+        let (over_descs, over_for): (Vec<_>, Vec<_>) = over.iter().enumerate().map(|(i, plane)| {
+            let (desc, key) = describe(&plane.0.texture);
+            (desc, (key, markers.get(i).is_some_and(Option::is_some)))
+        }).unzip();
         if let Some(p) =
             self.pictures.as_ref().filter(|p| p.made_for == key && p.generated.len() == count && p.over_for == over_for)
         {
@@ -1459,10 +1481,20 @@ impl Presenting {
         let over = over_descs
             .into_iter()
             .zip(over)
-            .map(|(mut desc, plane)| {
+            .enumerate()
+            .map(|(i, (mut desc, plane))| {
                 desc.Alignment = 0;
                 desc.Flags = D3D12_RESOURCE_FLAG_NONE;
-                Some((texture(&desc, OVER_REST)?, plane.1))
+                let markers = match markers.get(i).and_then(Option::as_ref) {
+                    Some(markers) => {
+                        let (mut desc, _) = describe(markers);
+                        desc.Alignment = 0;
+                        desc.Flags = D3D12_RESOURCE_FLAG_NONE;
+                        Some(texture(&desc, OVER_REST)?)
+                    }
+                    None => None,
+                };
+                Some(OverlayCopy { texture: texture(&desc, OVER_REST)?, format: plane.1, markers })
             })
             .collect::<Option<Vec<_>>>()?;
         let made = Arc::new(Pictures { kept, generated, over, made_for: key, over_for });
@@ -1938,7 +1970,12 @@ pub(crate) fn present(
     if p.refused == Some(wanted) {
         return aside(p, failed);
     }
-    let Some(pictures) = p.pictures_for(size, format, each as usize, over) else {
+    let markers = if crate::world_marker::enabled() {
+        over.iter().map(|plane| crate::world_marker::layer(&plane.0.texture)).collect::<Vec<_>>()
+    } else {
+        Vec::new()
+    };
+    let Some(pictures) = p.pictures_for(size, format, each as usize, over, &markers) else {
         give_up(generator, format_args!("no textures for the generated frames"));
         return aside(p, failed);
     };
@@ -2001,10 +2038,18 @@ pub(crate) fn present(
             crate::barriers::record_textures(list, &read);
             list.ResourceBarrier(&[transition(&pictures.kept, PICTURE_REST, D3D12_RESOURCE_STATE_COPY_DEST)]);
             list.CopyResource(&pictures.kept, &shown.texture);
-            for ((ours, _), plane) in pictures.over.iter().zip(over) {
-                list.ResourceBarrier(&[transition(ours, OVER_REST, D3D12_RESOURCE_STATE_COPY_DEST)]);
-                list.CopyResource(ours, &plane.0.texture);
-                list.ResourceBarrier(&[transition(ours, D3D12_RESOURCE_STATE_COPY_DEST, OVER_REST)]);
+            for (i, (ours, plane)) in pictures.over.iter().zip(over).enumerate() {
+                let copy_dest = D3D12_RESOURCE_STATE_COPY_DEST;
+                list.ResourceBarrier(&[transition(&ours.texture, OVER_REST, copy_dest)]);
+                list.CopyResource(&ours.texture, &plane.0.texture);
+                list.ResourceBarrier(&[transition(&ours.texture, copy_dest, OVER_REST)]);
+                if let Some((dest, source)) = ours.markers.as_ref().zip(markers.get(i).and_then(Option::as_ref)) {
+                    let copy_source = D3D12_RESOURCE_STATE_COPY_SOURCE;
+                    let render_target = D3D12_RESOURCE_STATE_RENDER_TARGET;
+                    list.ResourceBarrier(&[transition(dest, OVER_REST, copy_dest), transition(source, render_target, copy_source)]);
+                    list.CopyResource(dest, source);
+                    list.ResourceBarrier(&[transition(dest, copy_dest, OVER_REST), transition(source, copy_source, render_target)]);
+                }
             }
             crate::barriers::record_textures(list, &unread);
             if let Some(feature) = &feature {
@@ -2193,7 +2238,7 @@ pub(crate) fn present(
         }
     });
     // What the list names, until it has run.
-    p.retire(Box::new((pictures.clone(), inputs.copies.clone(), feature.clone(), hudless.clone())));
+    p.retire(Box::new((pictures.clone(), inputs.copies.clone(), feature.clone(), hudless.clone(), markers)));
     match made {
         Some(Some(new)) => {
             if let Some(old) = p.feature.replace(new) {

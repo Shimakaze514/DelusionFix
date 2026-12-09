@@ -9525,6 +9525,21 @@ impl Host {
         Ok(())
     }
 
+    pub(crate) fn initialize_marker_layer(&self, markers: &ID3D12Resource) -> windows::core::Result<()> {
+        let list = self.new_list()?;
+        list.keep(markers);
+        // SAFETY: the target starts in render-target state on this open list.
+        unsafe { list.list.ClearRenderTargetView(self.rtv(0, Some(markers), None), &[0.0; 4], None) };
+        list.close();
+        if late() {
+            self.execute_own(&list);
+        } else {
+            self.execute(&[&list]);
+        }
+        retire(list);
+        Ok(())
+    }
+
     /// Sends `list`, a closed list of ours (the present's copy), as a
     /// flight ([`late`]): not waited for, settled with the
     /// others. The caller keeps the list and does not reset it before the
@@ -13786,6 +13801,16 @@ impl Host {
                         crate::planes::record(self, list, &back, [width, height], format, texture, format, false);
                     }
                     for (plane, viewed, _, _) in &over {
+                        if crate::world_marker::enabled()
+                            && let Some(markers) = crate::world_marker::layer(&plane.texture)
+                        {
+                            let draw = D3D12_RESOURCE_STATE_RENDER_TARGET;
+                            let read = D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE;
+                            list.ResourceBarrier(&[transition(&markers, draw, read)]);
+                            crate::planes::record_markers(self, list, &back, [width, height], format, &markers, *viewed);
+                            list.ResourceBarrier(&[transition(&markers, read, draw)]);
+                            copy.keep(&markers);
+                        }
                         crate::planes::record(self, list, &back, [width, height], format, &plane.texture, *viewed, true);
                     }
                 }
