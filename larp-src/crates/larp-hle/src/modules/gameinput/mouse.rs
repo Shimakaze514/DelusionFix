@@ -68,6 +68,18 @@ static CONFIG_REV: AtomicU64 = AtomicU64::new(0);
 static SENS_BITS: AtomicU32 = AtomicU32::new(0);
 static INVERT_Y: AtomicBool = AtomicBool::new(false);
 static WHEEL_INVERT: AtomicBool = AtomicBool::new(false);
+/// `lmb_melee` / `LARP_LMB_MELEE` (off by default): on foot and unarmed, the
+/// left mouse button also presses X (melee). Needs the weapon read
+/// (`crate::vehicle::is_unarmed`, build 1.0.2.1).
+static LMB_MELEE: AtomicBool = AtomicBool::new(false);
+/// `ads_sensitivity` / `LARP_ADS_SENS` (1.0 by default: no change): the look
+/// sensitivity multiplier while aiming a weapon on foot (stick and direct camera).
+static ADS_SENS_BITS: AtomicU32 = AtomicU32::new(0);
+/// Aiming a weapon on foot now (set by `mnk_pad`).
+static ARMED_AIMING: AtomicBool = AtomicBool::new(false);
+/// `walk_scale` / `LARP_WALK_SCALE`: the left stick's length while the walk key is held.
+static WALK_SCALE_BITS: AtomicU32 = AtomicU32::new(0);
+const DEFAULT_WALK_SCALE: f32 = 0.4;
 /// Vehicle camera auto-center mode (`vehicle_auto_center` / `LARP_VEHICLE_AUTO_CENTER`).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 #[repr(u8)]
@@ -117,7 +129,7 @@ impl AutoCenterMode {
 }
 
 static VEHICLE_AUTO_CENTER_MODE: AtomicU8 = AtomicU8::new(AutoCenterMode::On as u8);
-/// `keyboard_driving` / `LARP_KEYBOARD_DRIVING` (off by default; `crate::vehicle`).
+/// `keyboard_driving` / `LARP_KEYBOARD_DRIVING` (on by default in Classic PC; `crate::vehicle`).
 static KEYBOARD_DRIVING: AtomicBool = AtomicBool::new(false);
 /// The capture was let go because the world map opened; taken back when it closes.
 static MAP_RELEASED: AtomicBool = AtomicBool::new(false);
@@ -180,22 +192,22 @@ pub(crate) const CONTROLS: &[ControlMeta] = &[
     ControlMeta {
         key: "sprint",
         aliases: &["a"],
-        label: "Sprint / Handbrake (A)",
-        about: "Xbox A: sprint on foot, handbrake in vehicles, confirm in menus.",
+        label: "Jump / Confirm (A)",
+        about: "Default game layout: jump on foot, confirm in menus, handbrake in vehicles.",
         default_text: "Shift",
     },
     ControlMeta {
         key: "jump",
         aliases: &["x"],
-        label: "Jump / Melee (X)",
-        about: "Xbox X: jump/climb/melee on foot, switch weapon in vehicles.",
+        label: "Melee (X)",
+        about: "Default game layout: melee on foot and contextual actions.",
         default_text: "Space",
     },
     ControlMeta {
         key: "reload",
         aliases: &["b"],
-        label: "Reload / Cancel (B)",
-        about: "Xbox B: reload weapon, melee/cancel, back in menus.",
+        label: "Crouch / Back (B)",
+        about: "Default game layout: crouch on foot and go back in menus.",
         default_text: "R",
     },
     ControlMeta {
@@ -222,22 +234,22 @@ pub(crate) const CONTROLS: &[ControlMeta] = &[
     ControlMeta {
         key: "cover",
         aliases: &["rb"],
-        label: "Cover / Car fire (RB)",
-        about: "Right bumper: take cover on foot, fire weapon from vehicle.",
+        label: "Cover / Next inventory (RB)",
+        about: "Take cover on foot, switch inventory panels while holding the wheel key, fire from vehicles.",
         default_text: "Q",
     },
     ControlMeta {
         key: "crouch",
         aliases: &["ls"],
-        label: "Crouch / Horn (LS)",
-        about: "Left stick click: crouch/stealth on foot, horn in vehicles.",
+        label: "Sprint / Horn (LS)",
+        about: "Default game layout: sprint on foot, horn in vehicles.",
         default_text: "Ctrl",
     },
     ControlMeta {
         key: "look_behind",
         aliases: &["rs"],
         label: "Look behind (RS)",
-        about: "Right stick click: look behind you (MMB also triggers RS).",
+        about: "Right stick click: look behind you. An unassigned middle click also sends this input.",
         default_text: "C",
     },
     ControlMeta {
@@ -317,7 +329,165 @@ pub(crate) const CONTROLS: &[ControlMeta] = &[
         about: "Hold under LARP_MOUSE_CAMERA=direct to steer the 360-degree Right Stick with mouse (minigames).",
         default_text: "Alt",
     },
+    ControlMeta {
+        key: "walk",
+        aliases: &[],
+        label: "Walk (hold)",
+        about: "Hold to walk slowly: the left stick is shortened to walk_scale (LARP_WALK_SCALE, 0.4). Unbound unless set here or by LARP_WALK_KEY.",
+        default_text: "none",
+    },
+    ControlMeta {
+        key: "horn",
+        aliases: &[],
+        label: "Horn (in vehicle)",
+        about: "Hold to sound the horn while driving (presses LS; needs keyboard_driving). Replaces that key's on-foot action in a vehicle. Unbound by default.",
+        default_text: "none",
+    },
+    ControlMeta {
+        key: "radio_wheel",
+        aliases: &[],
+        label: "Radio / vehicle menu (in vehicle)",
+        about: "While driving (keyboard_driving): D-pad Left, which is radio on foot and the indicator / vehicle menu at the wheel. Replaces that key's on-foot action in a vehicle. Unbound by default.",
+        default_text: "none",
+    },
+    ControlMeta {
+        key: "headlights",
+        aliases: &[],
+        label: "Headlights (in vehicle)",
+        about: "While driving (keyboard_driving): toggles headlights (presses X; also duck if held). Replaces that key's on-foot action in a vehicle. Unbound by default.",
+        default_text: "none",
+    },
+    ControlMeta {
+        key: "left_stick_drag",
+        aliases: &[],
+        label: "Puzzle drag: left stick (hold)",
+        about: "For left-stick puzzles, hold the binding and move the mouse. Releasing it centers the stick. Classic PC uses Mouse4.",
+        default_text: "none",
+    },
+    ControlMeta {
+        key: "right_stick_drag",
+        aliases: &[],
+        label: "Puzzle drag: right stick (R icon)",
+        about: "When a puzzle shows the R stick icon, hold R or Mouse5 and move the mouse. Releasing it centers the stick. The binding can be changed here.",
+        default_text: "none",
+    },
+    ControlMeta {
+        key: "flight_throttle_up",
+        aliases: &[],
+        label: "Aircraft: throttle up / climb",
+        about: "Pilot seat only: plane throttle, helicopter climb (Right Trigger). Replaces the key's normal action while flying. Unbound by default (Classic PC profile: Num+).",
+        default_text: "none",
+    },
+    ControlMeta {
+        key: "flight_throttle_down",
+        aliases: &[],
+        label: "Aircraft: throttle down / descend",
+        about: "Pilot seat only: plane brake / reverse, helicopter descend (Left Trigger). Unbound by default (Classic PC profile: Num-).",
+        default_text: "none",
+    },
+    ControlMeta {
+        key: "flight_yaw_left",
+        aliases: &[],
+        label: "Aircraft: yaw left (X)",
+        about: "Pilot seat only: yaw / rudder left (sends X, the title's aircraft scheme). Unbound by default (Classic PC profile: Q, Num7).",
+        default_text: "none",
+    },
+    ControlMeta {
+        key: "flight_yaw_right",
+        aliases: &[],
+        label: "Aircraft: yaw right (B)",
+        about: "Pilot seat only: yaw / rudder right (sends B, the title's aircraft scheme). Unbound by default (Classic PC profile: E, Num9).",
+        default_text: "none",
+    },
+    ControlMeta {
+        key: "flight_pitch_down",
+        aliases: &[],
+        label: "Aircraft: pitch forward (nose down)",
+        about: "Pilot seat only: left stick forward. Unbound by default (Classic PC profile: W, Num8).",
+        default_text: "none",
+    },
+    ControlMeta {
+        key: "flight_pitch_up",
+        aliases: &[],
+        label: "Aircraft: pitch back (nose up)",
+        about: "Pilot seat only: left stick back (lift off / climb). Unbound by default (Classic PC profile: S, Num5).",
+        default_text: "none",
+    },
+    ControlMeta {
+        key: "flight_roll_left",
+        aliases: &[],
+        label: "Aircraft: roll left",
+        about: "Pilot seat only: left stick left. Unbound by default (Classic PC profile: A, Num4).",
+        default_text: "none",
+    },
+    ControlMeta {
+        key: "flight_roll_right",
+        aliases: &[],
+        label: "Aircraft: roll right",
+        about: "Pilot seat only: left stick right. Unbound by default (Classic PC profile: D, Num6).",
+        default_text: "none",
+    },
+    ControlMeta {
+        key: "flight_fire",
+        aliases: &[],
+        label: "Aircraft: fire (RB)",
+        about: "Pilot seat only: fire the aircraft's weapons (sends RB, the title's aircraft scheme). Unbound by default (Classic PC profile: Space, Num0).",
+        default_text: "none",
+    },
+    ControlMeta {
+        key: "flight_gear",
+        aliases: &[],
+        label: "Aircraft: landing gear (L3)",
+        about: "Pilot seat only: landing gear (sends Left Stick click). Unbound by default (Classic PC profile: G).",
+        default_text: "none",
+    },
 ];
+
+/// The keys that fly an aircraft from the pilot's seat (`flight_*`,
+/// `flight_gear` in `controls.ini`). All unbound by default (the Modern PC
+/// profile): mouse & keyboard then flies as before, through the on-foot keys.
+#[derive(Clone, Debug, Default, PartialEq)]
+struct FlightBinds {
+    throttle_up: Vec<u8>,
+    throttle_down: Vec<u8>,
+    yaw_left: Vec<u8>,
+    yaw_right: Vec<u8>,
+    pitch_down: Vec<u8>,
+    pitch_up: Vec<u8>,
+    roll_left: Vec<u8>,
+    roll_right: Vec<u8>,
+    fire: Vec<u8>,
+    gear: Vec<u8>,
+}
+
+impl FlightBinds {
+    fn all(&self) -> impl Iterator<Item = u8> + '_ {
+        [
+            &self.throttle_up,
+            &self.throttle_down,
+            &self.yaw_left,
+            &self.yaw_right,
+            &self.pitch_down,
+            &self.pitch_up,
+            &self.roll_left,
+            &self.roll_right,
+            &self.fire,
+            &self.gear,
+        ]
+        .into_iter()
+        .flatten()
+        .copied()
+    }
+
+    /// Any flight key is bound: only then is the pilot's seat read and flown.
+    fn any(&self) -> bool {
+        self.all().next().is_some()
+    }
+
+    fn claims(&self, vk: u8) -> bool {
+        self.all().any(|k| k == vk)
+    }
+}
 
 const MB_LEFT: u32 = 1 << 0;
 const MB_RIGHT: u32 = 1 << 1;
@@ -325,6 +495,7 @@ const MB_MIDDLE: u32 = 1 << 2;
 const MB_X1: u32 = 1 << 3;
 const MB_X2: u32 = 1 << 4;
 
+#[derive(Clone, Debug, PartialEq)]
 struct Bindings {
     // Map of virtual key code -> button bit
     buttons: Vec<(u8, u32)>,
@@ -342,6 +513,20 @@ struct Bindings {
     /// Modifier held under `LARP_MOUSE_CAMERA=direct` to steer the analog Right Stick
     /// with the mouse (carjacking, lockpicking, fishing; default Alt).
     right_stick_mouse_vk: u8,
+    /// Held: walk (the left stick shortened to `walk_scale`). None unless
+    /// `walk` in controls.ini or `LARP_WALK_KEY` names keys.
+    walk_vks: Vec<u8>,
+    /// Held while driving (`keyboard_driving`): sounds the horn / NOS (presses LS). None by default.
+    horn_vks: Vec<u8>,
+    /// Held while driving: radio / vehicle menu (presses D-pad Left). None by default.
+    radio_vks: Vec<u8>,
+    /// Held while driving: headlights (presses X). None by default.
+    headlights_vks: Vec<u8>,
+    /// Held: the mouse places the left / right stick (puzzle drag). None by default.
+    left_drag_vks: Vec<u8>,
+    right_drag_vks: Vec<u8>,
+    /// Pilot-seat keys. None by default.
+    flight: FlightBinds,
 }
 
 fn parse_vk(name: &str) -> Option<u8> {
@@ -410,6 +595,11 @@ fn parse_vk(name: &str) -> Option<u8> {
         "NUM7" | "NUMPAD7" => Some(0x67),
         "NUM8" | "NUMPAD8" => Some(0x68),
         "NUM9" | "NUMPAD9" => Some(0x69),
+        "NUMMULTIPLY" | "NUMPADMULTIPLY" | "NUM*" => Some(0x6A),
+        "NUMADD" | "NUMPADADD" | "NUMPLUS" | "NUM+" => Some(0x6B),
+        "NUMSUBTRACT" | "NUMPADSUBTRACT" | "NUMMINUS" | "NUM-" => Some(0x6D),
+        "NUMDECIMAL" | "NUMPADDECIMAL" | "NUM." => Some(0x6E),
+        "NUMDIVIDE" | "NUMPADDIVIDE" | "NUM/" => Some(0x6F),
         "MINUS" | "-" => Some(0xBD),
         "EQUALS" | "PLUS" | "=" => Some(0xBB),
         "COMMA" | "," => Some(0xBC),
@@ -462,6 +652,11 @@ fn vk_name(vk: u8) -> String {
         0x22 => "PageDown".to_owned(),
         0x70..=0x7B => format!("F{}", vk - 0x70 + 1),
         0x60..=0x69 => format!("Num{}", vk - 0x60),
+        0x6A => "NumMultiply".to_owned(),
+        0x6B => "NumAdd".to_owned(),
+        0x6D => "NumSubtract".to_owned(),
+        0x6E => "NumDecimal".to_owned(),
+        0x6F => "NumDivide".to_owned(),
         0xBD => "Minus".to_owned(),
         0xBB => "Equals".to_owned(),
         0xBC => "Comma".to_owned(),
@@ -526,6 +721,7 @@ struct LiveStore {
     vehicle_auto_center: AutoCenterMode,
     keyboard_driving: bool,
     enabled: bool,
+    profile: Profile,
 }
 
 fn default_controls_save_path() -> PathBuf {
@@ -548,6 +744,31 @@ fn default_controls_save_path() -> PathBuf {
         }
     }
     PathBuf::from("controls.ini")
+}
+
+/// The walk keys: `walk` in controls.ini, else `LARP_WALK_KEY`, else none.
+fn walk_keys(custom: &HashMap<String, String>) -> Vec<u8> {
+    let raw = custom
+        .get("walk")
+        .cloned()
+        .or_else(|| std::env::var("LARP_WALK_KEY").ok())
+        .unwrap_or_default();
+    let trimmed = raw.trim();
+    if trimmed.is_empty()
+        || trimmed.eq_ignore_ascii_case("none")
+        || trimmed.eq_ignore_ascii_case("unbound")
+    {
+        return Vec::new();
+    }
+    let mut out = Vec::new();
+    for part in trimmed.split(',') {
+        if let Some(vk) = parse_vk(part.trim())
+            && !out.contains(&vk)
+        {
+            out.push(vk);
+        }
+    }
+    out
 }
 
 fn build_bindings(custom: &HashMap<String, String>) -> Bindings {
@@ -587,7 +808,7 @@ fn build_bindings(custom: &HashMap<String, String>) -> Bindings {
     push_bind(&["map"], b'M', MENU);
     push_bind(&["sprint", "a"], 0x10, A);
     push_bind(&["confirm"], 0x0D, A);
-    push_bind(&["x", "jump", "melee"], 0x20, X);
+    push_bind(&["x", "jump"], 0x20, X);
     push_bind(&["b", "reload"], b'R', B);
     push_bind(&["cancel"], 0x08, B);
     push_bind(&["y", "enter_vehicle"], b'F', Y);
@@ -600,6 +821,12 @@ fn build_bindings(custom: &HashMap<String, String>) -> Bindings {
     push_bind(&["dpaddown", "dpad_down"], 0x28, DOWN);
     push_bind(&["dpadleft", "dpad_left"], 0x25, LEFT);
     push_bind(&["dpadright", "dpad_right"], 0x27, RIGHT);
+    // `melee`: more keys for X beside jump's, none by default.
+    for vk in key_for(&["melee"], 0) {
+        if vk != 0 {
+            buttons.push((vk, X));
+        }
+    }
     buttons.push((b'1', UP));
     buttons.push((b'2', DOWN));
     buttons.push((b'3', LEFT));
@@ -622,6 +849,11 @@ fn build_bindings(custom: &HashMap<String, String>) -> Bindings {
         default
     };
 
+    // Keys that are unbound unless the file names them.
+    let optional_keys = |names: &[&str]| -> Vec<u8> {
+        key_for(names, 0).into_iter().filter(|&vk| vk != 0).collect()
+    };
+
     Bindings {
         buttons,
         focus_vks: key_for(&["focus"], 0x14),
@@ -633,6 +865,24 @@ fn build_bindings(custom: &HashMap<String, String>) -> Bindings {
         move_right: single_key(&["moveright", "move_right"], b'D'),
         handbrake_vk: single_key(&["handbrake"], 0x20),
         right_stick_mouse_vk: single_key(&["rightstickmouse", "right_stick_mouse"], 0x12),
+        walk_vks: walk_keys(custom),
+        horn_vks: optional_keys(&["horn"]),
+        radio_vks: optional_keys(&["radio_wheel"]),
+        headlights_vks: optional_keys(&["headlights"]),
+        left_drag_vks: optional_keys(&["left_stick_drag"]),
+        right_drag_vks: optional_keys(&["right_stick_drag"]),
+        flight: FlightBinds {
+            throttle_up: optional_keys(&["flight_throttle_up", "flightthrottleup"]),
+            throttle_down: optional_keys(&["flight_throttle_down", "flightthrottledown"]),
+            yaw_left: optional_keys(&["flight_yaw_left", "flightyawleft"]),
+            yaw_right: optional_keys(&["flight_yaw_right", "flightyawright"]),
+            pitch_down: optional_keys(&["flight_pitch_down", "flightpitchdown"]),
+            pitch_up: optional_keys(&["flight_pitch_up", "flightpitchup"]),
+            roll_left: optional_keys(&["flight_roll_left", "flightrollleft"]),
+            roll_right: optional_keys(&["flight_roll_right", "flightrollright"]),
+            fire: optional_keys(&["flight_fire", "flightfire"]),
+            gear: optional_keys(&["flight_gear", "flightgear"]),
+        },
     }
 }
 
@@ -742,8 +992,6 @@ fn store() -> &'static Mutex<LiveStore> {
             .ok()
             .and_then(|v| AutoCenterMode::parse(&v))
             .unwrap_or(AutoCenterMode::On);
-        let mut keyboard_driving =
-            std::env::var("LARP_KEYBOARD_DRIVING").is_ok_and(|v| v.trim() == "1");
         let mut enabled = controls_mode() != ControlsMode::Pad;
 
         let mut custom: HashMap<String, String> = HashMap::new();
@@ -829,16 +1077,88 @@ fn store() -> &'static Mutex<LiveStore> {
         {
             enabled = !(v == "0" || v.eq_ignore_ascii_case("false") || v.eq_ignore_ascii_case("off"));
         }
-        if let Some(v) = custom.get("keyboard_driving") {
-            keyboard_driving = v == "1" || v.eq_ignore_ascii_case("true") || v.eq_ignore_ascii_case("on");
-        }
+        let profile = load_profile(&mut raw_text, &mut custom);
+        let on_off = |v: &str| v == "1" || v.eq_ignore_ascii_case("true") || v.eq_ignore_ascii_case("on");
+        let keyboard_driving = if let Some(v) = custom.get("keyboard_driving") {
+            on_off(v)
+        } else if let Ok(v) = std::env::var("LARP_KEYBOARD_DRIVING") {
+            v.trim() == "1"
+        } else {
+            // Preserve the resolved option if the user later changes profile or rebinds a key.
+            let on = profile == Profile::Classic;
+            let value = if on { "1" } else { "0" };
+            custom.insert("keyboard_driving".to_owned(), value.to_owned());
+            raw_text = upsert_ini_key(&raw_text, "keyboard_driving", &[], value);
+            on
+        };
+        let env_f32 = |name: &str| {
+            std::env::var(name)
+                .ok()
+                .and_then(|v| v.trim().parse::<f32>().ok())
+                .filter(|v| v.is_finite())
+        };
+        let lmb_melee = custom
+            .get("lmb_melee")
+            .map(|v| on_off(v))
+            .unwrap_or_else(|| std::env::var("LARP_LMB_MELEE").is_ok_and(|v| on_off(v.trim())));
+        let ads_sens = custom
+            .get("ads_sensitivity")
+            .and_then(|v| v.parse::<f32>().ok())
+            .filter(|v| v.is_finite())
+            .or_else(|| env_f32("LARP_ADS_SENS"))
+            .unwrap_or(1.0)
+            .clamp(0.1, 2.0);
+        let walk_scale = custom
+            .get("walk_scale")
+            .and_then(|v| v.parse::<f32>().ok())
+            .filter(|v| v.is_finite())
+            .or_else(|| env_f32("LARP_WALK_SCALE"))
+            .unwrap_or(DEFAULT_WALK_SCALE)
+            .clamp(0.1, 0.95);
+        let flight_mouse = custom
+            .get("flight_mouse")
+            .map(|v| on_off(v))
+            .unwrap_or_else(|| std::env::var("LARP_FLIGHT_MOUSE").is_ok_and(|v| on_off(v.trim())));
+        let drag_range = custom
+            .get("stick_drag_range")
+            .and_then(|v| v.parse::<f32>().ok())
+            .filter(|v| v.is_finite())
+            .or_else(|| env_f32("LARP_STICK_DRAG_RANGE"))
+            .unwrap_or(DEFAULT_DRAG_RANGE)
+            .clamp(50.0, 5000.0);
+        FLIGHT_MOUSE.store(flight_mouse, Ordering::Relaxed);
+        DRAG_RANGE_BITS.store(drag_range.to_bits(), Ordering::Relaxed);
+        LMB_MELEE.store(lmb_melee, Ordering::Relaxed);
+        ADS_SENS_BITS.store(ads_sens.to_bits(), Ordering::Relaxed);
+        WALK_SCALE_BITS.store(walk_scale.to_bits(), Ordering::Relaxed);
 
         let bindings = Arc::new(build_bindings(&custom));
+        if lmb_melee || ads_sens != 1.0 || !bindings.walk_vks.is_empty() {
+            tracing::info!(
+                lmb_melee,
+                ads_sensitivity = ads_sens,
+                walk_keys = ?bindings.walk_vks.iter().map(|&vk| vk_name(vk)).collect::<Vec<_>>(),
+                walk_scale,
+                "mouse & keyboard extras on"
+            );
+        }
+        if bindings.flight.any() || !bindings.left_drag_vks.is_empty() || !bindings.right_drag_vks.is_empty() {
+            let names = |vks: &[u8]| vks.iter().map(|&vk| vk_name(vk)).collect::<Vec<_>>();
+            tracing::info!(
+                left_stick_drag = ?names(&bindings.left_drag_vks),
+                right_stick_drag = ?names(&bindings.right_drag_vks),
+                stick_drag_range = drag_range,
+                flight_keys = bindings.flight.any(),
+                flight_mouse,
+                "mouse & keyboard: puzzle drag / pilot-seat flight keys"
+            );
+        }
         tracing::info!(
             sensitivity = sens,
             invert_y,
             wheel_invert = wheel_inv,
             binds = bindings.buttons.len(),
+            profile = profile.as_str(),
             "mouse & keyboard config ready"
         );
 
@@ -853,6 +1173,7 @@ fn store() -> &'static Mutex<LiveStore> {
             vehicle_auto_center: auto_center,
             keyboard_driving,
             enabled,
+            profile,
         };
         sync_atomics(&live);
         Mutex::new(live)
@@ -981,6 +1302,18 @@ pub(crate) fn set_vehicle_auto_center_mode(mode: AutoCenterMode) -> Result<PathB
     })
 }
 
+/// Saves whether W/S should drive the vehicle throttle and brake. The hook
+/// reads this preference at title startup, so the setting takes effect after a restart.
+pub(crate) fn set_keyboard_driving(on: bool) -> Result<PathBuf, String> {
+    mutate_and_save(|s| {
+        s.keyboard_driving = on;
+        let val = if on { "1" } else { "0" };
+        s.entries
+            .insert("keyboard_driving".to_owned(), val.to_owned());
+        s.raw_text = upsert_ini_key(&s.raw_text, "keyboard_driving", &[], val);
+    })
+}
+
 pub(crate) fn format_binding(control_key: &str) -> String {
     let guard = store().lock().unwrap_or_else(|e| e.into_inner());
     let Some(meta) = CONTROLS.iter().find(|m| m.key == control_key) else {
@@ -1006,6 +1339,11 @@ pub(crate) fn format_binding(control_key: &str) -> String {
                 }
             }
         }
+        None if meta.key == "walk" => {
+            let names: Vec<String> = guard.bindings.walk_vks.iter().map(|&vk| vk_name(vk)).collect();
+            if names.is_empty() { "(unbound)".to_owned() } else { names.join(", ") }
+        }
+        None if meta.default_text == "none" => "(unbound)".to_owned(),
         None => meta.default_text.to_owned(),
     }
 }
@@ -1023,6 +1361,7 @@ pub(crate) fn rebind_control(control_key: &str, raw_vk: u8) -> Result<(String, P
         }
         s.entries.insert(meta.key.to_owned(), name.clone());
         s.raw_text = upsert_ini_key(&s.raw_text, meta.key, meta.aliases, &name);
+        mark_custom(s);
     })?;
     Ok((name, path))
 }
@@ -1038,10 +1377,305 @@ pub(crate) fn clear_control(control_key: &str) -> Result<PathBuf, String> {
         }
         s.entries.insert(meta.key.to_owned(), "none".to_owned());
         s.raw_text = upsert_ini_key(&s.raw_text, meta.key, meta.aliases, "none");
+        mark_custom(s);
     })
 }
 
-fn default_controls_ini_text() -> String {
+/// A set of key & mouse bindings the F10 Controls tab can switch between.
+///
+/// `Classic` is the Classic PC layout (`CLASSIC_PRESET`, default); `Modern` is
+/// the previous built-in layout (a file without binding keys); `Custom` is
+/// whatever the file says, and is what any single rebind, clear or hand-edit
+/// turns the profile into.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Profile {
+    Modern,
+    Classic,
+    Custom,
+}
+
+impl Profile {
+    pub(crate) const ALL: [Profile; 3] = [Profile::Classic, Profile::Modern, Profile::Custom];
+
+    pub(crate) fn as_str(self) -> &'static str {
+        match self {
+            Profile::Modern => "modern",
+            Profile::Classic => "classic",
+            Profile::Custom => "custom",
+        }
+    }
+
+    pub(crate) fn label(self) -> &'static str {
+        match self {
+            Profile::Modern => "Modern PC",
+            Profile::Classic => "Classic PC (default)",
+            Profile::Custom => "Custom",
+        }
+    }
+
+    pub(crate) fn parse(text: &str) -> Option<Profile> {
+        match text.trim().to_ascii_lowercase().as_str() {
+            "modern" | "default" => Some(Profile::Modern),
+            "classic" | "gta5" => Some(Profile::Classic),
+            "custom" => Some(Profile::Custom),
+            _ => None,
+        }
+    }
+
+    /// The `controls.ini` entries the profile sets (every binding key it does
+    /// not list is unbound from the file, i.e. at the built-in default).
+    fn preset(self) -> &'static [(&'static str, &'static str)] {
+        match self {
+            Profile::Classic => CLASSIC_PRESET,
+            Profile::Modern | Profile::Custom => &[],
+        }
+    }
+}
+
+/// The Classic PC layout, mapped onto the title's Default pad scheme.
+///
+/// `controls.ini` names still follow the pad buttons (`sprint` is Xbox A, ...).
+/// Under the title's Default pad scheme those buttons perform different actions
+/// (A jumps, L3 sprints, B crouches, X is melee, Y interacts). This table binds
+/// traditional PC keys to the ini names that emit the matching pad button.
+const CLASSIC_PRESET: &[(&str, &str)] = &[
+    ("move_up", "W"),
+    ("move_down", "S"),
+    ("move_left", "A"),
+    ("move_right", "D"),
+    ("walk", "G"),
+    // Space -> A (jump / climb; handbrake in a vehicle): the ini's `sprint`.
+    ("sprint", "SPACE"),
+    // X is melee in the game's Default layout.
+    ("jump", "B"),
+    // Shift -> L3 (run). Not `sprint` (that is A).
+    ("crouch", "SHIFT"),
+    // Ctrl -> B (crouch / rest).
+    ("reload", "CTRL"),
+    // F / E -> Y (interact on foot, enter / exit vehicle).
+    ("enter_vehicle", "F, E"),
+    ("interact", "none"),
+    ("weapon_wheel", "TAB"),
+    // The middle button can press RB while the other hand holds Tab (LB).
+    ("cover", "Q, MOUSE3"),
+    ("look_behind", "C"),
+    ("focus", "CAPSLOCK"),
+    ("confirm", "ENTER"),
+    ("cancel", "BACKSPACE"),
+    ("view", "V, M"),
+    ("menu", "ESC"),
+    ("pause", "P"),
+    ("map", "none"),
+    ("dpad_up", "UP, T"),
+    ("dpad_down", "DOWN"),
+    ("dpad_left", "LEFT"),
+    ("dpad_right", "RIGHT"),
+    ("aim_key", "Z"),
+    ("shoot_key", "X"),
+    ("handbrake", "SPACE"),
+    ("right_stick_mouse", "ALT"),
+    ("horn", "G"),
+    // Q in a vehicle -> D-pad Left (radio on foot; indicator / vehicle menu at the wheel).
+    ("radio_wheel", "Q"),
+    ("headlights", "H"),
+    // Added after the profile shipped (see `PRESET_ADDITIONS`): puzzle drag
+    // on the mouse's side buttons, and classic PC flight keys (pilot seat only).
+    ("left_stick_drag", "MOUSE4"),
+    ("right_stick_drag", "R, MOUSE5"),
+    // The game's aircraft keys as upstream PR #482 defines them (WASD pitch / roll,
+    // Q / E yaw, Space fire; LMB / RMB stay the throttle triggers), plus the
+    // numpad as classic PC games have it (NumLock on). No key is bound twice.
+    ("flight_throttle_up", "NUMADD"),
+    ("flight_throttle_down", "NUMSUBTRACT"),
+    ("flight_yaw_left", "Q, NUM7"),
+    ("flight_yaw_right", "E, NUM9"),
+    ("flight_pitch_down", "W, NUM8"),
+    ("flight_pitch_up", "S, NUM5"),
+    ("flight_roll_left", "A, NUM4"),
+    ("flight_roll_right", "D, NUM6"),
+    ("flight_fire", "SPACE, NUM0"),
+    ("flight_gear", "G"),
+];
+
+/// Preset keys added after `profile = classic` files were already written. A
+/// file that names the profile but not these keys is still that profile:
+/// the missing keys take the preset's value (filled in at load, so the
+/// Classic PC profile picks up new bindings without turning Custom).
+const PRESET_ADDITIONS: &[&str] = &[
+    "left_stick_drag",
+    "right_stick_drag",
+    "flight_throttle_up",
+    "flight_throttle_down",
+    "flight_yaw_left",
+    "flight_yaw_right",
+    "flight_pitch_down",
+    "flight_pitch_up",
+    "flight_roll_left",
+    "flight_roll_right",
+    "flight_fire",
+    "flight_gear",
+];
+
+/// `entries` with every [`PRESET_ADDITIONS`] key it lacks set to `p`'s value.
+fn with_preset_additions(entries: &HashMap<String, String>, p: Profile) -> HashMap<String, String> {
+    let mut filled = entries.clone();
+    for &(k, v) in p.preset() {
+        if PRESET_ADDITIONS.contains(&k) && !filled.contains_key(k) {
+            filled.insert(k.to_owned(), v.to_owned());
+        }
+    }
+    filled
+}
+
+/// Every `controls.ini` key (and alias) that binds a key or mouse button.
+fn binding_key_names() -> Vec<&'static str> {
+    let mut names: Vec<&'static str> = Vec::new();
+    for m in CONTROLS {
+        names.push(m.key);
+        names.extend(m.aliases.iter().copied());
+    }
+    names.extend(["melee", "confirm", "cancel", "pause", "map"]);
+    names
+}
+
+/// `text` without the lines that set any of `names` (comments and the rest stay).
+fn remove_ini_keys(text: &str, names: &[&str]) -> String {
+    let eol = if text.contains("\r\n") { "\r\n" } else { "\n" };
+    let kept: Vec<&str> = text
+        .trim_start_matches('\u{FEFF}')
+        .lines()
+        .filter(|raw_line| {
+            let code = raw_line.split([';', '#']).next().unwrap_or("").trim();
+            if code.is_empty() || code.starts_with('[') {
+                return true;
+            }
+            match code.split_once('=') {
+                Some((lhs, _)) => !names.iter().any(|n| lhs.trim().eq_ignore_ascii_case(n)),
+                None => true,
+            }
+        })
+        .collect();
+    let mut joined = kept.join(eol);
+    if !joined.is_empty() {
+        joined.push_str(eol);
+    }
+    joined
+}
+
+fn preset_entries(p: Profile) -> HashMap<String, String> {
+    p.preset().iter().map(|&(k, v)| (k.to_owned(), v.to_owned())).collect()
+}
+
+fn matches_preset(entries: &HashMap<String, String>, p: Profile) -> bool {
+    build_bindings(&preset_entries(p)) == build_bindings(&with_preset_additions(entries, p))
+}
+
+/// Recognize the old preset bindings so an update can add the new shortcuts.
+fn matches_previous_classic(entries: &HashMap<String, String>) -> bool {
+    let mut previous = preset_entries(Profile::Classic);
+    previous.insert("right_stick_drag".into(), "MOUSE5".into());
+    let mut old_entries = with_preset_additions(entries, Profile::Classic);
+    if !entries.contains_key("right_stick_drag") {
+        old_entries.insert("right_stick_drag".into(), "MOUSE5".into());
+    }
+    let actual = build_bindings(&old_entries);
+    if actual == build_bindings(&previous) {
+        return true;
+    }
+    previous.insert("cover".into(), "Q".into());
+    previous.insert("jump".into(), "MOUSE3, B".into());
+    if actual == build_bindings(&previous) {
+        return true;
+    }
+    // Some older files set the same keys in the separate melee entry.
+    previous.insert("jump".into(), "none".into());
+    previous.insert("melee".into(), "MOUSE3, B".into());
+    actual == build_bindings(&previous)
+}
+
+/// Read presets by name or exact layout. An unnamed copy of the previous
+/// defaults takes Classic PC, just like a file with only non-binding options.
+fn infer_profile(entries: &HashMap<String, String>) -> Profile {
+    let no_bindings = || !binding_key_names().iter().any(|key| entries.contains_key(*key));
+    let classic = || {
+        no_bindings()
+            || matches_preset(entries, Profile::Classic)
+            || matches_previous_classic(entries)
+    };
+    let profile_name = entries.get("profile");
+    match profile_name.and_then(|v| Profile::parse(v)) {
+        Some(Profile::Classic) | None if classic() => Profile::Classic,
+        Some(Profile::Modern) | None if matches_preset(entries, Profile::Modern) => {
+            if profile_name.is_none() {
+                Profile::Classic
+            } else {
+                Profile::Modern
+            }
+        }
+        _ => Profile::Custom,
+    }
+}
+
+fn load_profile(raw_text: &mut String, entries: &mut HashMap<String, String>) -> Profile {
+    let profile = infer_profile(entries);
+    if profile == Profile::Classic {
+        if matches_preset(entries, profile) {
+            // Older Classic files may omit the puzzle and flight keys.
+            for &(key, value) in profile.preset() {
+                if PRESET_ADDITIONS.contains(&key) && !entries.contains_key(key) {
+                    entries.insert(key.to_owned(), value.to_owned());
+                    *raw_text = upsert_ini_key(raw_text, key, &[], value);
+                }
+            }
+        } else {
+            apply_profile_to(raw_text, entries, profile);
+        }
+    }
+    profile
+}
+
+fn set_profile_entry(s: &mut LiveStore, p: Profile) {
+    s.profile = p;
+    s.entries.insert("profile".to_owned(), p.as_str().to_owned());
+    s.raw_text = upsert_ini_key(&s.raw_text, "profile", &[], p.as_str());
+}
+
+/// Any edit of a single binding makes the profile Custom.
+fn mark_custom(s: &mut LiveStore) {
+    set_profile_entry(s, Profile::Custom);
+}
+
+/// Makes `p` the active profile in the file's text and entries: a preset
+/// replaces every binding (options such as sensitivity stay), Custom only
+/// names the bindings as they are.
+fn apply_profile_to(raw_text: &mut String, entries: &mut HashMap<String, String>, p: Profile) {
+    if p != Profile::Custom {
+        let names = binding_key_names();
+        *raw_text = remove_ini_keys(raw_text, &names);
+        entries.retain(|k, _| !names.contains(&k.as_str()));
+        for &(k, v) in p.preset() {
+            entries.insert(k.to_owned(), v.to_owned());
+            *raw_text = upsert_ini_key(raw_text, k, &[], v);
+        }
+    }
+    entries.insert("profile".to_owned(), p.as_str().to_owned());
+    *raw_text = upsert_ini_key(raw_text, "profile", &[], p.as_str());
+}
+
+/// The active profile.
+pub(crate) fn profile() -> Profile {
+    store().lock().unwrap_or_else(|e| e.into_inner()).profile
+}
+
+/// Switches to profile `p` and saves `controls.ini`.
+pub(crate) fn set_profile(p: Profile) -> Result<PathBuf, String> {
+    mutate_and_save(|s| {
+        apply_profile_to(&mut s.raw_text, &mut s.entries, p);
+        s.profile = p;
+    })
+}
+
+fn default_controls_ini_text(keyboard_driving: bool) -> String {
     let mut lines = vec![
         "# Mouse & Keyboard controls for larp (editable live via F10 -> Controls)".to_owned(),
         "enabled = 1".to_owned(),
@@ -1049,8 +1683,12 @@ fn default_controls_ini_text() -> String {
         "invert_y = 0".to_owned(),
         "wheel_invert = 0".to_owned(),
         "vehicle_auto_center = 1".to_owned(),
+        format!(
+            "keyboard_driving = {}",
+            if keyboard_driving { "1" } else { "0" }
+        ),
     ];
-    for m in CONTROLS {
+    for m in CONTROLS.iter().filter(|m| m.default_text != "none") {
         lines.push(format!("{} = {}", m.key, m.default_text));
     }
     let mut text = lines.join("\n");
@@ -1060,35 +1698,15 @@ fn default_controls_ini_text() -> String {
 
 pub(crate) fn reset_defaults() -> Result<PathBuf, String> {
     mutate_and_save(|s| {
-        let mut text = default_controls_ini_text();
-        if s.keyboard_driving {
-            text = upsert_ini_key(&text, "keyboard_driving", &[], "1");
-        }
-        s.raw_text = text;
+        s.raw_text = default_controls_ini_text(s.keyboard_driving);
         s.entries = parse_ini_text(&s.raw_text);
         s.sens = 1.0;
         s.invert_y = false;
         s.wheel_invert = false;
         s.vehicle_auto_center = AutoCenterMode::On;
         s.enabled = controls_mode() != ControlsMode::Pad;
-    })
-}
-
-pub(crate) fn reset_standard_fps() -> Result<PathBuf, String> {
-    mutate_and_save(|s| {
-        let mut text = default_controls_ini_text();
-        if s.keyboard_driving {
-            text = upsert_ini_key(&text, "keyboard_driving", &[], "1");
-        }
-        text = upsert_ini_key(&text, "crouch", &["ls"], "Shift");
-        text = upsert_ini_key(&text, "sprint", &["a"], "Ctrl");
-        s.raw_text = text;
-        s.entries = parse_ini_text(&s.raw_text);
-        s.sens = 1.0;
-        s.invert_y = false;
-        s.wheel_invert = false;
-        s.vehicle_auto_center = AutoCenterMode::On;
-        s.enabled = controls_mode() != ControlsMode::Pad;
+        apply_profile_to(&mut s.raw_text, &mut s.entries, Profile::Classic);
+        s.profile = Profile::Classic;
     })
 }
 
@@ -1135,6 +1753,9 @@ fn bound_keys_of(cfg: &Bindings) -> Vec<(larp_core::pad::PadControl, Vec<u8>)> {
             || cfg.focus_vks.contains(&vk)
             || cfg.left_trigger_vk == vk
             || cfg.right_trigger_vk == vk
+            || cfg.walk_vks.contains(&vk)
+            || cfg.left_drag_vks.contains(&vk)
+            || cfg.right_drag_vks.contains(&vk)
     };
     let then_mouse = |first: Vec<u8>, vk: u8| -> Vec<u8> {
         if mouse_claimed(vk) {
@@ -1198,6 +1819,10 @@ pub(super) fn discard_motion() {
     RAW_DX.store(0, Ordering::Relaxed);
     RAW_DY.store(0, Ordering::Relaxed);
     WHEEL_ACCUM.store(0, Ordering::Relaxed);
+    // F10 / other blocked input stops calling `mnk_pad`, which is what
+    // otherwise clears this. Leave it set and the F10 Controls row (and
+    // `[` / `]` adjustment) would read the ADS-scaled sensitivity.
+    ARMED_AIMING.store(false, Ordering::Relaxed);
     crate::mousehook::clear_motion();
     let mut f = LOOK_FILTER.lock().unwrap_or_else(|e| e.into_inner());
     f.vx = 0.0;
@@ -1206,11 +1831,58 @@ pub(super) fn discard_motion() {
     f.last_motion = None;
 }
 
-/// The look sensitivity (`controls.ini` `sensitivity`, `LARP_MOUSE_SENS`; 1.0 by default),
-/// also the direct camera's multiplier (`mousehook`).
+/// The saved look sensitivity (`controls.ini` `sensitivity`, `LARP_MOUSE_SENS`;
+/// 1.0 by default). Used by F10 Controls and the `[` / `]` adjustment; this is
+/// never multiplied by `ads_sensitivity`.
 pub fn look_sensitivity() -> f32 {
     let _ = load_config();
     f32::from_bits(SENS_BITS.load(Ordering::Relaxed)).max(0.01)
+}
+
+/// Runtime camera look: `look_sensitivity()` times `ads_sensitivity` while
+/// aiming a weapon. Used by `mnk_pad` and the direct mouse camera.
+pub fn camera_look_sensitivity() -> f32 {
+    effective_look_sensitivity(
+        look_sensitivity(),
+        ads_multiplier(),
+        ARMED_AIMING.load(Ordering::Relaxed),
+    )
+}
+
+/// `base`, times `ads_mult` while aiming a weapon (`ads_sensitivity`).
+fn effective_look_sensitivity(base: f32, ads_mult: f32, armed_aiming: bool) -> f32 {
+    if armed_aiming { (base * ads_mult).max(0.01) } else { base.max(0.01) }
+}
+
+fn ads_multiplier() -> f32 {
+    match ADS_SENS_BITS.load(Ordering::Relaxed) {
+        0 => 1.0,
+        bits => f32::from_bits(bits).clamp(0.1, 2.0),
+    }
+}
+
+/// Whether the weapon-aware extras (`lmb_melee`, `ads_sensitivity`) want the
+/// equipped weapon read (`crate::vehicle::install`).
+pub fn weapon_read_wanted() -> bool {
+    let _ = load_config();
+    LMB_MELEE.load(Ordering::Relaxed) || ads_multiplier() != 1.0
+}
+
+/// On foot and unarmed, LMB also presses X (melee) when `lmb_melee` is on.
+/// Unknown weapon state: nothing, so hip fire never reloads.
+fn apply_lmb_melee(on_foot: bool, wheel_open: bool, mb: u32, enabled: bool, unarmed: Option<bool>, buttons: &mut u32) {
+    if enabled && on_foot && !wheel_open && mb & MB_LEFT != 0 && unarmed == Some(true) {
+        *buttons |= X;
+    }
+}
+
+/// The left stick shortened to `scale` (its direction kept) while walking.
+fn walk_stick(x: f32, y: f32, scale: f32) -> (f32, f32) {
+    let len = x.hypot(y);
+    if len <= 0.001 {
+        return (x, y);
+    }
+    (x / len * scale, y / len * scale)
 }
 
 /// Vehicle camera auto-center mode (`vehicle_auto_center`, `LARP_VEHICLE_AUTO_CENTER`).
@@ -1225,11 +1897,17 @@ pub fn vehicle_auto_center() -> bool {
 }
 
 /// Whether keyboard driving is asked for (`keyboard_driving`,
-/// `LARP_KEYBOARD_DRIVING`; off by default). `crate::vehicle::keyboard_driving`
+/// `LARP_KEYBOARD_DRIVING`; on by default in Classic PC). `crate::vehicle::keyboard_driving`
 /// says whether it is on.
 pub fn keyboard_driving_wanted() -> bool {
     let _ = load_config();
     KEYBOARD_DRIVING.load(Ordering::Relaxed)
+}
+
+/// Whether any pilot-seat flight key is bound (`flight_*` / `flight_gear`):
+/// `crate::vehicle` then reads where the player sits.
+pub fn flight_keys_wanted() -> bool {
+    mnk_enabled() && load_config().flight.any()
 }
 
 /// Whether the mouse's vertical look is inverted (`invert_y`).
@@ -1605,6 +2283,10 @@ fn bound_vk_held(keys: &[KeyState], mb: u32, vk: u8) -> bool {
     }
 }
 
+fn any_bound_vk_held(keys: &[KeyState], mb: u32, vks: &[u8]) -> bool {
+    vks.iter().any(|&vk| bound_vk_held(keys, mb, vk))
+}
+
 /// Whether `vk` names a mouse button (Mouse1..Mouse5), not a keyboard key.
 fn is_mouse_vk(vk: u8) -> bool {
     matches!(vk, 0x01 | 0x02 | 0x04 | 0x05 | 0x06)
@@ -1627,6 +2309,8 @@ fn eval_buttons(
     cinematic: bool,
     direct_active: bool,
 ) -> u32 {
+    // Horn / radio / headlights keys act only at the wheel; their on-foot action stays on foot.
+    let in_vehicle = driving;
     // At the wheel Shift / Ctrl lean, and the configurable handbrake key (default
     // Space) acts as Xbox A handbrake instead of its on-foot binding — yielding
     // back to its on-foot binding (Xbox X) in Cinematic Camera so holding Space
@@ -1639,9 +2323,26 @@ fn eval_buttons(
         .filter(|&&(vk, _)| {
             !(driving && lean_key(vk))
                 && !(handbrake_active && vk == cfg.handbrake_vk)
+                // Horn / radio / headlights keys do that, not their on-foot action, at the wheel.
+                && !(in_vehicle
+                    && (cfg.horn_vks.contains(&vk)
+                        || cfg.radio_vks.contains(&vk)
+                        || cfg.headlights_vks.contains(&vk)))
                 && bound_vk_held(keys, mb, vk)
         })
         .fold(0u32, |all, &(_, bit)| all | bit);
+    if in_vehicle {
+        if any_bound_vk_held(keys, mb, &cfg.horn_vks) {
+            buttons |= LEFT_STICK;
+        }
+        // D-pad Left is radio on foot and the indicator / vehicle menu at the wheel.
+        if any_bound_vk_held(keys, mb, &cfg.radio_vks) {
+            buttons |= LEFT;
+        }
+        if any_bound_vk_held(keys, mb, &cfg.headlights_vks) {
+            buttons |= X;
+        }
+    }
     if handbrake_active && bound_vk_held(keys, mb, cfg.handbrake_vk) {
         buttons |= A;
     }
@@ -1657,6 +2358,13 @@ fn eval_buttons(
             || (direct_active && cfg.right_stick_mouse_vk == vk)
             || cfg.left_trigger_vk == vk
             || cfg.right_trigger_vk == vk
+            || cfg.walk_vks.contains(&vk)
+            || cfg.left_drag_vks.contains(&vk)
+            || cfg.right_drag_vks.contains(&vk)
+            || (in_vehicle
+                && (cfg.horn_vks.contains(&vk)
+                    || cfg.radio_vks.contains(&vk)
+                    || cfg.headlights_vks.contains(&vk)))
     };
     if mb & MB_MIDDLE != 0 && !mouse_claimed(0x04) {
         buttons |= RIGHT_STICK;
@@ -1705,6 +2413,131 @@ fn apply_driving_overrides(
     *left_y = on(0x10) - on(0x11);
 }
 
+/// The game's stick dead zone, cleared radially for the puzzle drag (as the
+/// mouse-look curve does) so a small drag already registers its direction.
+const DRAG_DEAD_ZONE: f32 = 0.24;
+/// Drags shorter than this (stick units) stay centered.
+const DRAG_REST: f32 = 0.02;
+const DEFAULT_DRAG_RANGE: f32 = 400.0;
+
+/// `stick_drag_range` / `LARP_STICK_DRAG_RANGE`: mouse counts from the center
+/// to a full stick (400 by default: about half an inch at 800 DPI).
+static DRAG_RANGE_BITS: AtomicU32 = AtomicU32::new(0);
+/// `flight_mouse` / `LARP_FLIGHT_MOUSE` (off by default): in the pilot's seat
+/// (with flight keys bound) the mouse flies (pitch / roll on the left stick)
+/// instead of turning the camera.
+static FLIGHT_MOUSE: AtomicBool = AtomicBool::new(false);
+
+/// Where the puzzle drag has put each stick (raw, before the dead-zone clear).
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+struct DragSticks {
+    left: Option<(f32, f32)>,
+    right: Option<(f32, f32)>,
+}
+
+static DRAG: Mutex<DragSticks> = Mutex::new(DragSticks { left: None, right: None });
+
+/// The stick's place after `dx`, `dy` mouse counts: `range` counts make a
+/// full stick, mouse up is stick up (unless `invert_y`), and it stays inside
+/// the unit circle, so circling the mouse turns the stick round its rim.
+fn drag_step(pos: (f32, f32), dx: f32, dy: f32, range: f32, invert_y: bool) -> (f32, f32) {
+    let y_sign = if invert_y { 1.0 } else { -1.0 };
+    normalize_unit_circle(pos.0 + dx / range, pos.1 + dy * y_sign / range)
+}
+
+/// The stick a drag place gives the game: centered while short, else its
+/// direction kept and its length lifted past the dead zone.
+fn drag_output(pos: (f32, f32)) -> (f32, f32) {
+    let len = pos.0.hypot(pos.1);
+    if len < DRAG_REST {
+        return (0.0, 0.0);
+    }
+    let out = DRAG_DEAD_ZONE + (1.0 - DRAG_DEAD_ZONE) * len.min(1.0);
+    (pos.0 / len * out, pos.1 / len * out)
+}
+
+/// Advances one stick's drag: held, it starts at the center and follows the
+/// mouse; released, it is gone (the stick recenters).
+fn advance_drag(slot: &mut Option<(f32, f32)>, held: bool, dx: f32, dy: f32, range: f32, invert_y: bool) -> Option<(f32, f32)> {
+    if !held {
+        *slot = None;
+        return None;
+    }
+    let pos = drag_step(slot.unwrap_or((0.0, 0.0)), dx, dy, range, invert_y);
+    *slot = Some(pos);
+    Some(drag_output(pos))
+}
+
+fn drag_range() -> f32 {
+    match DRAG_RANGE_BITS.load(Ordering::Relaxed) {
+        0 => DEFAULT_DRAG_RANGE,
+        bits => f32::from_bits(bits),
+    }
+}
+
+/// `eval_buttons` in the pilot's seat: keys bound to flying do that only.
+fn eval_flight_buttons(cfg: &Bindings, keys: &[KeyState], mb: u32, direct_active: bool) -> u32 {
+    let mut free = Bindings {
+        buttons: cfg.buttons.iter().copied().filter(|&(vk, _)| !cfg.flight.claims(vk)).collect(),
+        focus_vks: cfg.focus_vks.iter().copied().filter(|&vk| !cfg.flight.claims(vk)).collect(),
+        ..cfg.clone()
+    };
+    // A mouse button bound to flying does not also press its stand-in pad button.
+    let mut mb_free = mb;
+    for (vk, bit) in [(0x04, MB_MIDDLE), (0x05, MB_X1), (0x06, MB_X2)] {
+        if cfg.flight.claims(vk) {
+            mb_free &= !bit;
+        }
+    }
+    free.walk_vks.clear();
+    eval_buttons(&free, keys, mb_free, false, false, direct_active)
+}
+
+/// The pilot's-seat keys on the pad the title's aircraft read (RT / LT throttle
+/// or climb / descend, X / B yaw, the left stick pitch and roll, RB fire, L3
+/// the landing gear). Move keys that are not flight keys still move the left
+/// stick; LMB / RMB stay RT / LT.
+#[allow(clippy::too_many_arguments)]
+fn apply_flight_overrides(
+    cfg: &Bindings,
+    keys: &[KeyState],
+    mb: u32,
+    buttons: &mut u32,
+    left_trigger: &mut f32,
+    right_trigger: &mut f32,
+    left_x: &mut f32,
+    left_y: &mut f32,
+) {
+    let f = &cfg.flight;
+    let held = |vks: &[u8]| -> f32 { if any_bound_vk_held(keys, mb, vks) { 1.0 } else { 0.0 } };
+    let free = |vks: &[u8]| -> f32 {
+        if vks.iter().any(|&vk| !f.claims(vk) && bound_vk_held(keys, mb, vk)) { 1.0 } else { 0.0 }
+    };
+    *left_x = (held(&f.roll_right) - held(&f.roll_left) + free(&[cfg.move_right]) - free(&[cfg.move_left])).clamp(-1.0, 1.0);
+    *left_y = (held(&f.pitch_down) - held(&f.pitch_up) + free(&[cfg.move_up]) - free(&[cfg.move_down])).clamp(-1.0, 1.0);
+    *right_trigger = right_trigger.max(held(&f.throttle_up));
+    *left_trigger = left_trigger.max(held(&f.throttle_down));
+    // Aircraft scheme (upstream PRs #482 and #794):
+    // yaw left / right are X / B, fire is RB, the landing gear is L3.
+    if held(&f.yaw_left) > 0.0 {
+        *buttons |= X;
+    }
+    if held(&f.yaw_right) > 0.0 {
+        *buttons |= B;
+    }
+    if held(&f.fire) > 0.0 {
+        *buttons |= RIGHT_SHOULDER;
+    }
+    if held(&f.gear) > 0.0 {
+        *buttons |= LEFT_STICK;
+    }
+}
+
+/// Of a key axis and a mouse axis, the one pushed further.
+fn stronger(key: f32, mouse: f32) -> f32 {
+    if mouse.abs() > key.abs() { mouse } else { key }
+}
+
 /// Builds a `PadState` from PC Mouse & Keyboard when `LARP_CONTROLS=mnk` or mouse is captured.
 pub(super) fn mnk_pad(keys: &[KeyState]) -> PadState {
     let cfg = load_config();
@@ -1718,7 +2551,8 @@ pub(super) fn mnk_pad(keys: &[KeyState]) -> PadState {
 
     let direct_active = crate::mousehook::active();
     let captured = CAPTURED.load(Ordering::Relaxed);
-    MAP_OPEN_HINT.store(crate::mapmouse::is_map_active(), Ordering::Relaxed);
+    let map_open = crate::mapmouse::is_map_active();
+    MAP_OPEN_HINT.store(map_open, Ordering::Relaxed);
     LAST_MAP_POLL_US.store(super::now(), Ordering::Release);
     let wheel_open = crate::mousehook::refresh_radial_wheel_cache();
 
@@ -1727,6 +2561,17 @@ pub(super) fn mnk_pad(keys: &[KeyState]) -> PadState {
     } else {
         0
     };
+
+    // Where the player sits, read only when a seat feature is on.
+    let force_on_foot = FORCE_ON_FOOT_MODE.load(Ordering::Relaxed);
+    let seat = if !force_on_foot && (crate::vehicle::keyboard_driving() || cfg.flight.any()) {
+        crate::vehicle::seat()
+    } else {
+        crate::vehicle::Seat::None
+    };
+    let driving = crate::vehicle::keyboard_driving() && seat == crate::vehicle::Seat::Driver;
+    let flying = cfg.flight.any() && seat == crate::vehicle::Seat::AircraftPilot;
+    let flight_mouse = flying && captured && !map_open && FLIGHT_MOUSE.load(Ordering::Relaxed);
 
     // Right-Stick mouse hold (default Alt) for carjacking / lockpicking / fishing
     // under `LARP_MOUSE_CAMERA=direct`: temporarily pauses direct camera look and
@@ -1737,16 +2582,24 @@ pub(super) fn mnk_pad(keys: &[KeyState]) -> PadState {
         && bound_vk_held(keys, mb, cfg.right_stick_mouse_vk)
         && !key_held(keys, 0x0D) // don't collide with Alt+Enter
         && !key_held(keys, 0x09); // don't collide with Alt+Tab
-    let was_rs_mouse = RIGHT_STICK_MOUSE_ACTIVE.swap(rs_mouse_held, Ordering::Relaxed);
-    if rs_mouse_held && !was_rs_mouse {
+    // Puzzle drag (`left_stick_drag` / `right_stick_drag`): while held the
+    // mouse places that stick, and it stays where the mouse leaves it.
+    let drag_ok = captured && !map_open;
+    let left_drag_held = drag_ok && any_bound_vk_held(keys, mb, &cfg.left_drag_vks);
+    let right_drag_held = drag_ok && any_bound_vk_held(keys, mb, &cfg.right_drag_vks);
+    // The mouse is on a stick now, not the direct camera.
+    let mouse_on_pad = rs_mouse_held || left_drag_held || right_drag_held || flight_mouse;
+    let was_on_pad = RIGHT_STICK_MOUSE_ACTIVE.swap(mouse_on_pad, Ordering::Relaxed);
+    if mouse_on_pad && !was_on_pad {
         crate::mousehook::clear_motion();
     }
 
-    let driving = !FORCE_ON_FOOT_MODE.load(Ordering::Relaxed)
-        && crate::vehicle::keyboard_driving()
-        && crate::vehicle::seat() == crate::vehicle::Seat::Driver;
     let cinematic = driving && crate::vehicle::is_cinematic_camera_active();
-    let mut buttons = eval_buttons(&cfg, keys, mb, driving, cinematic, direct_active);
+    let mut buttons = if flying {
+        eval_flight_buttons(&cfg, keys, mb, direct_active)
+    } else {
+        eval_buttons(&cfg, keys, mb, driving, cinematic, direct_active)
+    };
 
     let wheel = WHEEL_ACCUM.swap(0, Ordering::Relaxed);
     if wheel > 0 {
@@ -1771,6 +2624,7 @@ pub(super) fn mnk_pad(keys: &[KeyState]) -> PadState {
     let mut left_trigger = bound_trigger(cfg.left_trigger_vk, MB_RIGHT);
     let mut right_trigger = bound_trigger(cfg.right_trigger_vk, MB_LEFT);
     let mut left_y = on(cfg.move_up) - on(cfg.move_down);
+    let mut left_x = on(cfg.move_right) - on(cfg.move_left);
     if driving {
         apply_driving_overrides(
             &cfg,
@@ -1781,6 +2635,17 @@ pub(super) fn mnk_pad(keys: &[KeyState]) -> PadState {
             &mut buttons,
             &mut left_trigger,
             &mut right_trigger,
+            &mut left_y,
+        );
+    } else if flying {
+        apply_flight_overrides(
+            &cfg,
+            keys,
+            mb,
+            &mut buttons,
+            &mut left_trigger,
+            &mut right_trigger,
+            &mut left_x,
             &mut left_y,
         );
     }
@@ -1806,16 +2671,45 @@ pub(super) fn mnk_pad(keys: &[KeyState]) -> PadState {
         right_trigger = 1.0;
     }
 
+    // Weapon-aware extras (off unless asked): unarmed LMB melee, and the
+    // aiming sensitivity. The weapon is read only when one of them is on.
+    let weapon_extras = LMB_MELEE.load(Ordering::Relaxed) || ads_multiplier() != 1.0;
+    let on_foot = weapon_extras && crate::vehicle::seat() == crate::vehicle::Seat::None;
+    let unarmed = if weapon_extras && on_foot { crate::vehicle::is_unarmed() } else { None };
+    apply_lmb_melee(on_foot, wheel_open, mb, LMB_MELEE.load(Ordering::Relaxed), unarmed, &mut buttons);
+    ARMED_AIMING.store(
+        on_foot && !wheel_open && unarmed == Some(false) && left_trigger > 0.5,
+        Ordering::Relaxed,
+    );
+
     let dx = RAW_DX.swap(0, Ordering::Relaxed) as f32;
     let dy = RAW_DY.swap(0, Ordering::Relaxed) as f32;
-    let sens = f32::from_bits(SENS_BITS.load(Ordering::Relaxed)).max(0.01);
+    let sens = camera_look_sensitivity();
+    let invert_y = INVERT_Y.load(Ordering::Relaxed);
+    let (left_drag, right_drag) = {
+        let mut d = DRAG.lock().unwrap_or_else(|e| e.into_inner());
+        let range = drag_range();
+        (
+            advance_drag(&mut d.left, left_drag_held, dx, dy, range, invert_y),
+            advance_drag(&mut d.right, right_drag_held, dx, dy, range, invert_y),
+        )
+    };
     // With the direct camera (LARP_MOUSE_CAMERA=direct) live, the mouse turns the camera
     // itself (`mousehook`), not the stick; in menus, the map, the weapon wheel, and while
     // holding `right_stick_mouse` (Alt) for minigames it stays here.
-    let (mut rx, mut ry) = if !rs_mouse_held && crate::mousehook::camera_live() {
+    let (mut rx, mut ry) = if let Some(r) = right_drag {
+        r
+    } else if left_drag.is_some() {
+        (0.0, 0.0)
+    } else if flight_mouse {
+        let (mx, my) = smooth_mouse_stick(dx, dy, sens, invert_y);
+        left_x = stronger(left_x, mx);
+        left_y = stronger(left_y, my);
+        (0.0, 0.0)
+    } else if !rs_mouse_held && crate::mousehook::camera_live() {
         (0.0, 0.0)
     } else {
-        smooth_mouse_stick(dx, dy, sens, INVERT_Y.load(Ordering::Relaxed))
+        smooth_mouse_stick(dx, dy, sens, invert_y)
     };
 
     // Keyboard arrow-style fallback for right stick (I/J/K/L) normalized to unit circle
@@ -1824,11 +2718,22 @@ pub(super) fn mnk_pad(keys: &[KeyState]) -> PadState {
         (rx, ry) = normalize_unit_circle(on(b'L') - on(b'J'), on(b'I') - on(b'K'));
     }
 
+    if !driving && !flying && cfg.walk_vks.iter().any(|&vk| bound_vk_held(keys, mb, vk)) {
+        let scale = match WALK_SCALE_BITS.load(Ordering::Relaxed) {
+            0 => DEFAULT_WALK_SCALE,
+            bits => f32::from_bits(bits),
+        };
+        (left_x, left_y) = walk_stick(left_x, left_y, scale);
+    }
+    if let Some(l) = left_drag {
+        (left_x, left_y) = l;
+    }
+
     PadState {
         buttons,
         left_trigger,
         right_trigger,
-        left_x: on(cfg.move_right) - on(cfg.move_left),
+        left_x,
         left_y,
         right_x: rx,
         right_y: ry,
@@ -1876,6 +2781,265 @@ mod tests {
     }
 
     #[test]
+    fn reset_controls_text_preserves_keyboard_driving_on_and_off() {
+        for (enabled, expected) in [(false, "0"), (true, "1")] {
+            let parsed = parse_ini_text(&default_controls_ini_text(enabled));
+            assert_eq!(
+                parsed.get("keyboard_driving").map(String::as_str),
+                Some(expected)
+            );
+        }
+    }
+
+    #[test]
+    fn walk_key_is_unbound_by_default_and_read_from_controls_ini() {
+        let none = build_bindings(&parse_ini_text("sprint = SHIFT\n"));
+        if std::env::var("LARP_WALK_KEY").is_err() {
+            assert!(none.walk_vks.is_empty());
+        }
+        let cfg = build_bindings(&parse_ini_text("walk = G, Mouse4\n"));
+        assert_eq!(cfg.walk_vks, vec![b'G', 0x05]);
+        let off = build_bindings(&parse_ini_text("walk = none\n"));
+        assert!(off.walk_vks.is_empty());
+    }
+
+    #[test]
+    fn profile_of_a_file_without_the_key_keeps_existing_files_working() {
+        let mut text = "sensitivity = 2.0\n".to_owned();
+        let mut entries = parse_ini_text(&text);
+        assert_eq!(load_profile(&mut text, &mut entries), Profile::Classic);
+        assert_eq!(entries.get("sensitivity").map(String::as_str), Some("2.0"));
+        assert_eq!(parse_ini_text(&text), entries);
+        assert!(matches_preset(&entries, Profile::Classic));
+        // Bindings from before profiles: Custom, nothing is rewritten.
+        assert_eq!(infer_profile(&parse_ini_text("sprint = Ctrl\n")), Profile::Custom);
+        // A file that holds exactly the Classic PC layout is recognised as it.
+        assert_eq!(infer_profile(&preset_entries(Profile::Classic)), Profile::Classic);
+        let modern = parse_ini_text("profile = modern\n");
+        assert_eq!(infer_profile(&modern), Profile::Modern);
+    }
+
+    #[test]
+    fn profile_key_is_believed_only_while_bindings_match() {
+        let mut classic = preset_entries(Profile::Classic);
+        classic.insert("profile".to_owned(), "classic".to_owned());
+        assert_eq!(infer_profile(&classic), Profile::Classic);
+        classic.insert("jump".to_owned(), "J".to_owned());
+        assert_eq!(infer_profile(&classic), Profile::Custom, "one edited binding");
+        let mut modern = HashMap::new();
+        modern.insert("profile".to_owned(), "modern".to_owned());
+        assert_eq!(infer_profile(&modern), Profile::Modern);
+        modern.insert("sprint".to_owned(), "Ctrl".to_owned());
+        assert_eq!(infer_profile(&modern), Profile::Custom);
+        // Custom stays Custom even if the bindings equal a preset.
+        let mut custom = preset_entries(Profile::Classic);
+        custom.insert("profile".to_owned(), "custom".to_owned());
+        assert_eq!(infer_profile(&custom), Profile::Custom);
+    }
+
+    #[test]
+    fn unnamed_previous_defaults_upgrade_without_changing_named_or_edited_layouts() {
+        // As in #2467, the file lists the previous default bindings without a profile name.
+        let previous = default_controls_ini_text(true).replace("sensitivity = 1.00", "sensitivity = 1.50");
+        let mut text = previous.clone();
+        let mut entries = parse_ini_text(&text);
+        assert!(matches_preset(&entries, Profile::Modern));
+        assert_eq!(load_profile(&mut text, &mut entries), Profile::Classic);
+        assert!(matches_preset(&entries, Profile::Classic));
+        assert_eq!(entries.get("sensitivity").map(String::as_str), Some("1.50"));
+        assert_eq!(entries.get("keyboard_driving").map(String::as_str), Some("1"));
+        assert_eq!(parse_ini_text(&text), entries);
+
+        for (original, expected) in [
+            (format!("{previous}profile = modern\n"), Profile::Modern),
+            (format!("{previous}profile = custom\n"), Profile::Custom),
+            (upsert_ini_key(&previous, "cover", &[], "G"), Profile::Custom),
+        ] {
+            let mut text = original.clone();
+            let mut entries = parse_ini_text(&text);
+            assert_eq!(load_profile(&mut text, &mut entries), expected);
+            assert_eq!(text, original);
+        }
+    }
+
+    #[test]
+    fn older_classic_and_gta5_files_take_the_mouse_shortcut_without_overwriting_edits() {
+        for (name, jump, melee) in [("classic", "MOUSE3, B", None), ("gta5", "none", Some("MOUSE3, B"))] {
+            let mut text = "sensitivity = 2.0\n".to_owned();
+            let mut entries = preset_entries(Profile::Classic);
+            entries.insert("profile".into(), name.into());
+            entries.insert("jump".into(), jump.into());
+            entries.insert("cover".into(), "Q".into());
+            entries.insert("right_stick_drag".into(), "MOUSE5".into());
+            if let Some(melee) = melee {
+                entries.insert("melee".into(), melee.into());
+            }
+            for (key, value) in &entries {
+                text = upsert_ini_key(&text, key, &[], value);
+            }
+            entries = parse_ini_text(&text);
+            assert_eq!(load_profile(&mut text, &mut entries), Profile::Classic);
+            assert_eq!(entries.get("cover").map(String::as_str), Some("Q, MOUSE3"));
+            assert_eq!(entries.get("jump").map(String::as_str), Some("B"));
+            assert_eq!(entries.get("right_stick_drag").map(String::as_str), Some("R, MOUSE5"));
+            assert_eq!(entries.get("sensitivity").map(String::as_str), Some("2.0"));
+            assert_eq!(parse_ini_text(&text), entries);
+        }
+
+        let mut text = "profile = classic\ncover = E\n".to_owned();
+        let mut entries = parse_ini_text(&text);
+        assert_eq!(load_profile(&mut text, &mut entries), Profile::Custom);
+        assert_eq!(text, "profile = classic\ncover = E\n");
+    }
+
+    #[test]
+    fn switching_profile_replaces_bindings_and_keeps_options() {
+        let mut text = "# my file\nsensitivity = 2.5\nsprint = Ctrl\nA = Shift\nlb = Q\nprofile = custom\n".to_owned();
+        let mut entries = parse_ini_text(&text);
+        apply_profile_to(&mut text, &mut entries, Profile::Classic);
+        let parsed = parse_ini_text(&text);
+        assert_eq!(parsed, entries, "text and entries agree");
+        assert_eq!(parsed.get("sensitivity").map(String::as_str), Some("2.5"));
+        assert_eq!(parsed.get("sprint").map(String::as_str), Some("SPACE"));
+        assert_eq!(parsed.get("crouch").map(String::as_str), Some("SHIFT"));
+        assert!(!parsed.contains_key("a") && !parsed.contains_key("lb"));
+        assert_eq!(parsed.get("profile").map(String::as_str), Some("classic"));
+        assert!(text.contains("# my file"));
+        assert_eq!(infer_profile(&parsed), Profile::Classic);
+
+        apply_profile_to(&mut text, &mut entries, Profile::Modern);
+        let parsed = parse_ini_text(&text);
+        assert_eq!(parsed.get("profile").map(String::as_str), Some("modern"));
+        assert!(!parsed.contains_key("jump") && !parsed.contains_key("horn"));
+        assert_eq!(parsed.get("sensitivity").map(String::as_str), Some("2.5"));
+        assert_eq!(infer_profile(&parsed), Profile::Modern);
+        // Modern PC is exactly the default bindings.
+        assert_eq!(build_bindings(&parsed), build_bindings(&HashMap::new()));
+
+        // Custom keeps the bindings, only names them.
+        let mut text = "jump = J\n".to_owned();
+        let mut entries = parse_ini_text(&text);
+        apply_profile_to(&mut text, &mut entries, Profile::Custom);
+        assert_eq!(parse_ini_text(&text).get("jump").map(String::as_str), Some("J"));
+        assert_eq!(infer_profile(&parse_ini_text(&text)), Profile::Custom);
+    }
+
+    #[test]
+    fn classic_preset_only_uses_known_binding_keys_and_valid_keys() {
+        let names = binding_key_names();
+        for &(k, v) in CLASSIC_PRESET {
+            assert!(names.contains(&k), "{k} is not a binding key");
+            if !v.eq_ignore_ascii_case("none") {
+                for part in v.split(',') {
+                    assert!(parse_vk(part.trim()).is_some(), "{k} = {v}: bad key {part}");
+                }
+            }
+        }
+        assert_ne!(build_bindings(&preset_entries(Profile::Classic)), build_bindings(&HashMap::new()));
+    }
+
+    #[test]
+    fn horn_and_radio_keys_act_only_in_a_vehicle() {
+        let mut b = default_bindings();
+        b.horn_vks = vec![b'G'];
+        b.radio_vks = vec![b'Q'];
+        // On foot: Q is cover (RB), G does nothing.
+        assert_eq!(eval_buttons(&b, &[ks(b'Q')], 0, false, false, false), RIGHT_SHOULDER);
+        assert_eq!(eval_buttons(&b, &[ks(b'G')], 0, false, false, false), 0);
+        // Driving: G is the horn (LS), Q is D-pad Left (radio / vehicle menu), not cover (RB).
+        assert_eq!(eval_buttons(&b, &[ks(b'G')], 0, true, false, false), LEFT_STICK);
+        assert_eq!(eval_buttons(&b, &[ks(b'Q')], 0, true, false, false), LEFT);
+        b.headlights_vks = vec![b'H'];
+        // On foot H does nothing; driving, H is headlights (X).
+        assert_eq!(eval_buttons(&b, &[ks(b'H')], 0, false, false, false), 0);
+        assert_eq!(eval_buttons(&b, &[ks(b'H')], 0, true, false, false), X);
+    }
+
+    #[test]
+    fn classic_preset_keys_emit_the_games_default_pad_actions() {
+        let b = build_bindings(&preset_entries(Profile::Classic));
+        let press = |vk: u8| eval_buttons(&b, &[ks(vk)], 0, false, false, false);
+        // Shift runs (L3), it does not jump (A).
+        assert_eq!(press(0x10), LEFT_STICK);
+        // Space jumps (A), it does not melee (X).
+        assert_eq!(press(0x20), A);
+        // Ctrl crouches (B).
+        assert_eq!(press(0x11), B);
+        // F / E interact or enter (Y), not D-pad Right.
+        assert_eq!(press(b'F'), Y);
+        assert_eq!(press(b'E'), Y);
+        // R moves the puzzle stick without pressing a pad button.
+        assert_eq!(press(b'R'), 0);
+        assert!(any_bound_vk_held(&[ks(b'R')], 0, &b.right_drag_vks));
+        assert!(any_bound_vk_held(&[], MB_X2, &b.right_drag_vks));
+        assert_eq!(press(b'Q'), RIGHT_SHOULDER);
+        assert_eq!(press(b'C'), RIGHT_STICK);
+        // Tab is the loadout / holster (LB); CapsLock is focus (LS+RS).
+        assert_eq!(press(0x09), LEFT_SHOULDER);
+        assert_eq!(press(0x14), LEFT_STICK | RIGHT_STICK);
+        // Tab can stay held while the mouse switches panels (LB + RB).
+        assert_eq!(
+            eval_buttons(&b, &[ks(0x09)], MB_MIDDLE, false, false, false),
+            LEFT_SHOULDER | RIGHT_SHOULDER,
+        );
+        assert_eq!(eval_buttons(&b, &[], MB_MIDDLE, false, false, false), RIGHT_SHOULDER);
+        // Keyboard B still sends melee (X).
+        assert_eq!(press(b'B'), X);
+        // In a vehicle: Space handbrake is A (same button), G horn, Q D-pad Left, H headlights (X).
+        assert_eq!(eval_buttons(&b, &[ks(0x20)], 0, true, false, false), A);
+        assert_eq!(eval_buttons(&b, &[ks(b'G')], 0, true, false, false), LEFT_STICK);
+        assert_eq!(eval_buttons(&b, &[ks(b'Q')], 0, true, false, false), LEFT);
+        assert_eq!(eval_buttons(&b, &[ks(b'H')], 0, true, false, false), X);
+        // On foot G walks (no pad button) and H is only headlights in a vehicle.
+        assert_eq!(press(b'G'), 0);
+        assert_eq!(press(b'H'), 0);
+    }
+
+    #[test]
+    fn walk_stick_keeps_direction_and_shortens() {
+        let (x, y) = walk_stick(1.0, 1.0, 0.4);
+        assert!((x.hypot(y) - 0.4).abs() < 1e-5);
+        assert!((x - y).abs() < 1e-6);
+        let (x, y) = walk_stick(0.0, -1.0, 0.4);
+        assert!(x.abs() < 1e-6 && (y + 0.4).abs() < 1e-6);
+        assert_eq!(walk_stick(0.0, 0.0, 0.4), (0.0, 0.0));
+    }
+
+    #[test]
+    fn ads_sensitivity_scales_only_while_aiming_armed() {
+        assert!((effective_look_sensitivity(0.8, 0.5, false) - 0.8).abs() < 1e-6);
+        assert!((effective_look_sensitivity(0.8, 0.5, true) - 0.4).abs() < 1e-6);
+    }
+
+    #[test]
+    fn discard_motion_clears_armed_aiming_so_look_sensitivity_stays_at_the_base() {
+        ARMED_AIMING.store(true, Ordering::Relaxed);
+        discard_motion();
+        assert!(!ARMED_AIMING.load(Ordering::Relaxed));
+    }
+
+    #[test]
+    fn lmb_melee_only_on_foot_unarmed_and_when_on() {
+        let run = |on_foot, wheel, mb, enabled, unarmed| {
+            let mut b = 0;
+            apply_lmb_melee(on_foot, wheel, mb, enabled, unarmed, &mut b);
+            b & X != 0
+        };
+        assert!(run(true, false, MB_LEFT, true, Some(true)));
+        assert!(!run(true, false, MB_LEFT, false, Some(true)));
+        assert!(!run(true, false, MB_LEFT, true, Some(false)));
+        assert!(!run(true, false, MB_LEFT, true, None));
+        assert!(!run(false, false, MB_LEFT, true, Some(true)));
+        assert!(!run(true, true, MB_LEFT, true, Some(true)));
+        assert!(!run(true, false, MB_RIGHT, true, Some(true)));
+    }
+
+    #[test]
+    fn reset_text_leaves_walk_to_the_environment() {
+        assert!(!parse_ini_text(&default_controls_ini_text(false)).contains_key("walk"));
+    }
+
+    #[test]
     fn modifier_vks_match_left_and_right_host_keys() {
         // Host reports VK_LSHIFT (0xA0), VK_RCONTROL (0xA3), VK_LMENU (0xA4)
         let keys = [ks(0xA0), ks(0xA3), ks(0xA4)];
@@ -1913,6 +3077,13 @@ mod tests {
             move_right: b'D',
             handbrake_vk: 0x20,
             right_stick_mouse_vk: 0x12,
+            walk_vks: Vec::new(),
+            horn_vks: Vec::new(),
+            radio_vks: Vec::new(),
+            headlights_vks: Vec::new(),
+            left_drag_vks: Vec::new(),
+            right_drag_vks: Vec::new(),
+            flight: FlightBinds::default(),
         }
     }
 
@@ -1972,7 +3143,7 @@ mod tests {
     fn vk_name_round_trips_with_parse_vk() {
         for vk in [
             b'W', b'E', b'0', b'9', 0x20, 0x10, 0x11, 0x12, 0x09, 0x0D, 0x1B, 0x08, 0x25, 0x26,
-            0x27, 0x28, 0x14, 0x2D, 0x2E, 0x24, 0x23, 0x21, 0x22, 0x70, 0x7B, 0x60, 0x69, 0xBD,
+            0x27, 0x28, 0x14, 0x2D, 0x2E, 0x24, 0x23, 0x21, 0x22, 0x70, 0x7B, 0x60, 0x69, 0x6A, 0x6B, 0x6D, 0x6E, 0x6F, 0xBD,
             0xBB, 0xBC, 0xBE, 0xBF, 0xBA, 0xDB, 0xDD, 0xDC, 0xC0, 0xDE,
         ] {
             let name = vk_name(vk);
@@ -2037,6 +3208,25 @@ mod tests {
         let b = build_bindings(&map);
         assert_eq!(b.right_trigger_vk, 0x05);
         assert_eq!(eval_buttons(&b, &[], MB_X1, false, false, false), 0);
+    }
+
+    #[test]
+    fn melee_adds_a_key_for_x_beside_jump() {
+        let mouse4 = |b: &Bindings| eval_buttons(b, &[], MB_X1, false, false, false);
+        let space = |b: &Bindings| eval_buttons(b, &[ks(0x20)], 0, false, false, false);
+        // An explicit X binding and a separate melee binding both emit X.
+        let b = build_bindings(&parse_ini_text("jump = SPACE\nmelee = Mouse4\n"));
+        assert_eq!(mouse4(&b), X, "Mouse4 presses X, not LB");
+        assert_eq!(space(&b), X, "Space still jumps");
+        // Melee alone keeps jump's default key.
+        let b = build_bindings(&parse_ini_text("melee = Mouse4\n"));
+        assert_eq!(space(&b), X, "Space still jumps");
+        // Each is cleared on its own.
+        let b = build_bindings(&parse_ini_text("jump = none\nmelee = Mouse4\n"));
+        assert_eq!(mouse4(&b), X);
+        assert_eq!(space(&b), 0);
+        let b = build_bindings(&parse_ini_text("jump = SPACE\nmelee = none\n"));
+        assert_eq!(space(&b), X);
     }
 
     #[test]
@@ -2117,5 +3307,225 @@ mod tests {
         assert_eq!(normalize_unit_circle(1.0, 0.0), (1.0, 0.0));
         let (dx, dy) = normalize_unit_circle(1.0, 1.0);
         assert!((dx.hypot(dy) - 1.0).abs() < 1e-5);
+    }
+
+    #[test]
+    fn modern_default_binds_no_flight_or_drag_keys() {
+        let b = build_bindings(&HashMap::new());
+        assert!(!b.flight.any());
+        assert!(b.left_drag_vks.is_empty() && b.right_drag_vks.is_empty());
+        // An explicitly selected Modern PC profile can omit its bindings.
+        assert_eq!(infer_profile(&parse_ini_text("profile = modern\n")), Profile::Modern);
+        let mut modern = HashMap::new();
+        modern.insert("profile".to_owned(), "modern".to_owned());
+        assert_eq!(with_preset_additions(&modern, Profile::Modern), modern);
+    }
+
+    #[test]
+    fn classic_preset_flies_with_upstream_keys_and_the_numpad() {
+        let b = build_bindings(&preset_entries(Profile::Classic));
+        let f = &b.flight;
+        // Throttle: Num+ / Num- (LMB / RMB are the throttle triggers themselves).
+        assert_eq!(f.throttle_up, vec![0x6B]);
+        assert_eq!(f.throttle_down, vec![0x6D]);
+        // #482's keys first, the numpad as the alternate.
+        assert_eq!(f.yaw_left, vec![b'Q', 0x67]);
+        assert_eq!(f.yaw_right, vec![b'E', 0x69]);
+        assert_eq!(f.pitch_down, vec![b'W', 0x68], "W / Num8: nose down");
+        assert_eq!(f.pitch_up, vec![b'S', 0x65], "S / Num5: nose up");
+        assert_eq!(f.roll_left, vec![b'A', 0x64]);
+        assert_eq!(f.roll_right, vec![b'D', 0x66]);
+        assert_eq!(f.fire, vec![0x20, 0x60]);
+        assert_eq!(f.gear, vec![b'G']);
+        // No key does two flight actions.
+        let all: Vec<u8> = f.all().collect();
+        let mut unique = all.clone();
+        unique.sort_unstable();
+        unique.dedup();
+        assert_eq!(all.len(), unique.len(), "a key is bound to two flight actions: {all:?}");
+        assert_eq!(b.left_drag_vks, vec![0x05]);
+        assert_eq!(b.right_drag_vks, vec![b'R', 0x06]);
+        for k in PRESET_ADDITIONS {
+            assert!(CLASSIC_PRESET.iter().any(|&(n, _)| n == *k), "{k} is not in the preset");
+            assert!(CONTROLS.iter().any(|m| m.key == *k && m.default_text == "none"), "{k}: unbound by default");
+        }
+    }
+
+    #[test]
+    fn a_classic_file_from_before_the_flight_keys_stays_classic_and_takes_them() {
+        // The user's file: profile = classic with the layout as it shipped.
+        let mut old = preset_entries(Profile::Classic);
+        for k in PRESET_ADDITIONS {
+            old.remove(*k);
+        }
+        old.insert("profile".to_owned(), "classic".to_owned());
+        assert_eq!(infer_profile(&old), Profile::Classic);
+        let filled = with_preset_additions(&old, Profile::Classic);
+        assert_eq!(filled.get("flight_pitch_down").map(String::as_str), Some("W, NUM8"));
+        assert_eq!(filled.get("left_stick_drag").map(String::as_str), Some("MOUSE4"));
+        // Without the profile line, the old exact layout is Classic PC too.
+        old.remove("profile");
+        assert_eq!(infer_profile(&old), Profile::Classic);
+        // An edited old binding is still Custom; additions are not forced on Custom.
+        old.insert("jump".to_owned(), "J".to_owned());
+        assert_eq!(infer_profile(&old), Profile::Custom);
+        assert!(!build_bindings(&with_preset_additions(&old, Profile::Custom)).flight.any());
+        // A flight key the user cleared is respected (not refilled): Custom.
+        let mut cleared = preset_entries(Profile::Classic);
+        cleared.insert("profile".to_owned(), "classic".to_owned());
+        cleared.insert("flight_pitch_down".to_owned(), "none".to_owned());
+        assert_eq!(infer_profile(&cleared), Profile::Custom);
+    }
+
+    #[test]
+    fn switching_to_modern_removes_flight_and_drag_keys() {
+        let mut text = "sensitivity = 2.0\nflight_pitch_down = NUM8\nleft_stick_drag = MOUSE4\nprofile = classic\n".to_owned();
+        let mut entries = parse_ini_text(&text);
+        apply_profile_to(&mut text, &mut entries, Profile::Modern);
+        let parsed = parse_ini_text(&text);
+        assert!(!parsed.contains_key("flight_pitch_down"));
+        assert!(!parsed.contains_key("left_stick_drag"));
+        assert_eq!(parsed.get("sensitivity").map(String::as_str), Some("2.0"));
+        apply_profile_to(&mut text, &mut entries, Profile::Classic);
+        let parsed = parse_ini_text(&text);
+        assert_eq!(parsed.get("flight_roll_right").map(String::as_str), Some("D, NUM6"));
+        assert_eq!(infer_profile(&parsed), Profile::Classic);
+    }
+
+    fn fly(b: &Bindings, keys: &[KeyState], mb: u32) -> (u32, f32, f32, f32, f32) {
+        let mut buttons = eval_flight_buttons(b, keys, mb, true);
+        let (mut lt, mut rt) = (0.0, 0.0);
+        let mut lx = 0.0;
+        let mut ly = 0.0;
+        apply_flight_overrides(b, keys, mb, &mut buttons, &mut lt, &mut rt, &mut lx, &mut ly);
+        (buttons, lt, rt, lx, ly)
+    }
+
+    #[test]
+    fn pilot_seat_keys_map_to_pad_flight_controls() {
+        let b = build_bindings(&preset_entries(Profile::Classic));
+        // Each action by its upstream key and by its numpad key: the same pad input.
+        // W / Num8 nose down (stick forward), S / Num5 nose up (stick back): no throttle.
+        for vk in [b'W', 0x68] {
+            assert_eq!(fly(&b, &[ks(vk)], 0), (0, 0.0, 0.0, 0.0, 1.0));
+        }
+        for vk in [b'S', 0x65] {
+            assert_eq!(fly(&b, &[ks(vk)], 0), (0, 0.0, 0.0, 0.0, -1.0));
+        }
+        // A / Num4 roll left, D / Num6 roll right (left stick), not yaw.
+        for vk in [b'A', 0x64] {
+            assert_eq!(fly(&b, &[ks(vk)], 0), (0, 0.0, 0.0, -1.0, 0.0));
+        }
+        for vk in [b'D', 0x66] {
+            assert_eq!(fly(&b, &[ks(vk)], 0), (0, 0.0, 0.0, 1.0, 0.0));
+        }
+        // Q / Num7 yaw left (X), E / Num9 yaw right (B): not cover (RB), not LB / RB.
+        for vk in [b'Q', 0x67] {
+            assert_eq!(fly(&b, &[ks(vk)], 0), (X, 0.0, 0.0, 0.0, 0.0));
+        }
+        for vk in [b'E', 0x69] {
+            assert_eq!(fly(&b, &[ks(vk)], 0), (B, 0.0, 0.0, 0.0, 0.0));
+        }
+        // Num+ throttle up (RT), Num- throttle down (LT).
+        assert_eq!(fly(&b, &[ks(0x6B)], 0), (0, 0.0, 1.0, 0.0, 0.0));
+        assert_eq!(fly(&b, &[ks(0x6D)], 0), (0, 1.0, 0.0, 0.0, 0.0));
+        // Space / Num0 fire (RB), it does not jump / handbrake (A).
+        for vk in [0x20, 0x60] {
+            assert_eq!(fly(&b, &[ks(vk)], 0).0, RIGHT_SHOULDER);
+        }
+        // G landing gear (L3), not walk.
+        assert_eq!(fly(&b, &[ks(b'G')], 0).0, LEFT_STICK);
+        // LMB / RMB keep RT / LT (the triggers mnk_pad sets are not cleared).
+        let (mut buttons, mut lt, mut rt, mut lx, mut ly) = (0, 1.0, 1.0, 0.0, 0.0);
+        apply_flight_overrides(&b, &[], MB_LEFT | MB_RIGHT, &mut buttons, &mut lt, &mut rt, &mut lx, &mut ly);
+        assert_eq!((lt, rt), (1.0, 1.0));
+        // Diagonals: nose up + roll right together.
+        let (_, _, _, lx, ly) = fly(&b, &[ks(0x65), ks(0x66)], 0);
+        assert_eq!((lx, ly), (1.0, -1.0));
+        // The key and its numpad twin together do not double the stick.
+        assert_eq!(fly(&b, &[ks(b'W'), ks(0x68)], 0).4, 1.0);
+    }
+
+    #[test]
+    fn flight_keys_win_over_their_on_foot_button_and_free_move_keys_still_steer() {
+        // Custom: Num8 also bound to D-pad Up, W left as a move key only.
+        let b = build_bindings(&parse_ini_text(
+            "dpad_up = NUM8\nflight_pitch_down = NUM8\nflight_yaw_left = Q\n",
+        ));
+        let (buttons, _, rt, _, ly) = fly(&b, &[ks(0x68)], 0);
+        assert_eq!(buttons & UP, 0, "Num8 flies, it does not press D-pad Up");
+        assert_eq!(ly, 1.0);
+        assert_eq!(rt, 0.0);
+        // Q is yaw (X), not cover (RB); W still pushes the left stick.
+        assert_eq!(fly(&b, &[ks(b'Q')], 0).0, X);
+        assert_eq!(fly(&b, &[ks(b'W')], 0).4, 1.0);
+        // Off the pilot seat nothing changes: Num8 is D-pad Up, Q is cover.
+        assert_eq!(eval_buttons(&b, &[ks(0x68)], 0, false, false, false), UP);
+        assert_eq!(eval_buttons(&b, &[ks(b'Q')], 0, false, false, false), RIGHT_SHOULDER);
+    }
+
+    #[test]
+    fn flight_keys_accept_the_compact_spelling_of_upstream_pr_794() {
+        let b = build_bindings(&parse_ini_text("FlightPitchDown = Num8\nflightyawleft = Q\nFlightFire = Mouse4, Space\nflightgear = G\n"));
+        assert_eq!(b.flight.pitch_down, vec![0x68]);
+        assert_eq!(b.flight.yaw_left, vec![b'Q']);
+        assert_eq!(parse_vk("NumAdd"), Some(0x6B));
+        assert_eq!(vk_name(0x6D), "NumSubtract");
+        assert_eq!(b.flight.fire, vec![0x05, 0x20]);
+        assert_eq!(b.flight.gear, vec![b'G']);
+        // Flying with a fire key: Space does not also jump, and Mouse4 is not LB.
+        assert_eq!(fly(&b, &[ks(0x20)], 0).0, RIGHT_SHOULDER);
+        assert_eq!(fly(&b, &[], MB_X1).0, RIGHT_SHOULDER);
+    }
+
+    #[test]
+    fn puzzle_drag_holds_its_place_and_turns_round_the_rim() {
+        let range = 400.0;
+        // 200 counts right: half a stick, held while the mouse rests.
+        let p = drag_step((0.0, 0.0), 200.0, 0.0, range, false);
+        assert!((p.0 - 0.5).abs() < 1e-6 && p.1 == 0.0);
+        assert_eq!(drag_step(p, 0.0, 0.0, range, false), p);
+        // Mouse up (negative counts) is stick up; invert_y flips it.
+        assert!(drag_step((0.0, 0.0), 0.0, -400.0, range, false).1 > 0.99);
+        assert!(drag_step((0.0, 0.0), 0.0, -400.0, range, true).1 < -0.99);
+        // Pushed past the rim it stays on the unit circle and turns with the mouse.
+        let rim = drag_step((0.0, 0.0), 4000.0, 0.0, range, false);
+        assert!((rim.0 - 1.0).abs() < 1e-6);
+        let turned = drag_step(rim, 0.0, -400.0, range, false);
+        assert!((turned.0.hypot(turned.1) - 1.0).abs() < 1e-5);
+        assert!(turned.1 > 0.5, "moving up at the right rim turns it upward");
+        // Output: tiny drags rest, others clear the dead zone keeping the angle.
+        assert_eq!(drag_output((0.01, 0.0)), (0.0, 0.0));
+        let o = drag_output((0.1, 0.1));
+        assert!((o.0 - o.1).abs() < 1e-6 && o.0.hypot(o.1) > DRAG_DEAD_ZONE);
+        let full = drag_output((1.0, 0.0));
+        assert!((full.0 - 1.0).abs() < 1e-6);
+    }
+
+    #[test]
+    fn puzzle_drag_recenters_on_release_and_starts_from_the_center() {
+        let mut slot = None;
+        assert!(advance_drag(&mut slot, true, 400.0, 0.0, 400.0, false).is_some());
+        let held = advance_drag(&mut slot, true, 0.0, 0.0, 400.0, false).unwrap();
+        assert!((held.0 - 1.0).abs() < 1e-5 && held.1 == 0.0, "held where the mouse left it");
+        assert_eq!(advance_drag(&mut slot, false, 50.0, 0.0, 400.0, false), None);
+        assert_eq!(slot, None);
+        let again = advance_drag(&mut slot, true, 0.0, 0.0, 400.0, false);
+        assert_eq!(again, Some((0.0, 0.0)), "a new hold starts centered");
+    }
+
+    #[test]
+    fn side_buttons_bound_to_a_drag_do_not_press_lb_rb_or_show_in_prompts() {
+        let b = build_bindings(&preset_entries(Profile::Classic));
+        assert_eq!(eval_buttons(&b, &[], MB_X1, false, false, true), 0);
+        assert_eq!(eval_buttons(&b, &[], MB_X2, false, false, true), 0);
+        use larp_core::pad::PadControl as C;
+        let bound = bound_keys_of(&b);
+        assert!(!keys_of(&bound, C::LeftShoulder).contains(&0x05));
+        assert!(!keys_of(&bound, C::RightShoulder).contains(&0x06));
+        // Modern PC default: the side buttons are still LB / RB.
+        let d = default_bindings();
+        assert_eq!(eval_buttons(&d, &[], MB_X1, false, false, true), LEFT_SHOULDER);
+        assert_eq!(eval_buttons(&d, &[], MB_X2, false, false, true), RIGHT_SHOULDER);
     }
 }

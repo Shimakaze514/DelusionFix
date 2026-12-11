@@ -67,22 +67,26 @@ const SENS_STEPS: &[f32] = &[
 /// Rows of the `Controls` tab: MnK options, rebindable actions, and Reset.
 #[derive(Clone, Copy, Debug)]
 enum ControlRow {
+    Profile,
     Enabled,
     Sensitivity,
     InvertY,
     WheelInvert,
     VehicleAutoCenter,
+    KeyboardDriving,
     Bind(usize),
     ResetDefaults,
 }
 
 fn control_rows() -> Vec<ControlRow> {
     let mut rows = vec![
+        ControlRow::Profile,
         ControlRow::Enabled,
         ControlRow::Sensitivity,
         ControlRow::InvertY,
         ControlRow::WheelInvert,
         ControlRow::VehicleAutoCenter,
+        ControlRow::KeyboardDriving,
     ];
     for i in 0..mouse::CONTROLS.len() {
         rows.push(ControlRow::Bind(i));
@@ -481,8 +485,12 @@ fn act_on(s: &mut State, act: u32) {
 
 fn control_choice_count(row: ControlRow) -> usize {
     match row {
-        ControlRow::Enabled | ControlRow::InvertY | ControlRow::WheelInvert => 2,
-        ControlRow::VehicleAutoCenter | ControlRow::ResetDefaults => 3,
+        ControlRow::Enabled
+        | ControlRow::InvertY
+        | ControlRow::WheelInvert
+        | ControlRow::KeyboardDriving
+        | ControlRow::ResetDefaults => 2,
+        ControlRow::VehicleAutoCenter | ControlRow::Profile => 3,
         ControlRow::Sensitivity => SENS_STEPS.len(),
         ControlRow::Bind(_) => 0,
     }
@@ -490,6 +498,10 @@ fn control_choice_count(row: ControlRow) -> usize {
 
 fn control_current_edit_idx(row: ControlRow) -> usize {
     match row {
+        ControlRow::Profile => mouse::Profile::ALL
+            .iter()
+            .position(|&p| p == mouse::profile())
+            .unwrap_or(0),
         ControlRow::Enabled => usize::from(mouse::live_enabled()),
         ControlRow::Sensitivity => nearest_sens_idx(mouse::look_sensitivity()),
         ControlRow::InvertY => usize::from(mouse::look_invert_y()),
@@ -499,14 +511,21 @@ fn control_current_edit_idx(row: ControlRow) -> usize {
             mouse::AutoCenterMode::Auto => 1,
             mouse::AutoCenterMode::On => 2,
         },
-        ControlRow::ResetDefaults => 0, // 0 = cancel, 1 = Standard, 2 = Standard FPS
+        ControlRow::KeyboardDriving => usize::from(mouse::keyboard_driving_wanted()),
+        ControlRow::ResetDefaults => 0,
         ControlRow::Bind(_) => 0,
     }
 }
 
 fn control_edit_choice_text(row: ControlRow, idx: usize) -> String {
     match row {
-        ControlRow::Enabled | ControlRow::InvertY | ControlRow::WheelInvert => {
+        ControlRow::Profile => mouse::Profile::ALL[idx.min(mouse::Profile::ALL.len() - 1)]
+            .label()
+            .to_owned(),
+        ControlRow::Enabled
+        | ControlRow::InvertY
+        | ControlRow::WheelInvert
+        | ControlRow::KeyboardDriving => {
             if idx == 0 {
                 "off".to_owned()
             } else {
@@ -520,8 +539,7 @@ fn control_edit_choice_text(row: ControlRow, idx: usize) -> String {
         },
         ControlRow::Sensitivity => format!("{:.2}", SENS_STEPS[idx.min(SENS_STEPS.len() - 1)]),
         ControlRow::ResetDefaults => match idx {
-            1 => "Standard (GTA)".to_owned(),
-            2 => "Standard FPS".to_owned(),
+            1 => "Classic PC".to_owned(),
             _ => "cancel".to_owned(),
         },
         ControlRow::Bind(_) => String::new(),
@@ -530,6 +548,24 @@ fn control_edit_choice_text(row: ControlRow, idx: usize) -> String {
 
 fn apply_control_edit(s: &mut State, row: ControlRow, idx: usize) {
     let res = match row {
+        ControlRow::Profile => {
+            let p = mouse::Profile::ALL[idx.min(mouse::Profile::ALL.len() - 1)];
+            if p == mouse::profile() {
+                return;
+            }
+            mouse::set_profile(p).map(|path| {
+                format!(
+                    "Controls profile -> {} ({}){}",
+                    p.label(),
+                    path.file_name().unwrap_or_default().to_string_lossy(),
+                    if p == mouse::Profile::Custom {
+                        ": bindings kept."
+                    } else {
+                        ": all bindings replaced."
+                    }
+                )
+            })
+        }
         ControlRow::Enabled => {
             let on = idx != 0;
             mouse::set_live_enabled(on).map(|p| {
@@ -583,16 +619,20 @@ fn apply_control_edit(s: &mut State, row: ControlRow, idx: usize) {
                 )
             })
         }
+        ControlRow::KeyboardDriving => {
+            let on = idx != 0;
+            mouse::set_keyboard_driving(on).map(|p| {
+                format!(
+                    "Keyboard driving -> {} ({}; restart to apply)",
+                    if on { "on" } else { "off" },
+                    p.file_name().unwrap_or_default().to_string_lossy()
+                )
+            })
+        }
         ControlRow::ResetDefaults => match idx {
             1 => mouse::reset_defaults().map(|p| {
                 format!(
-                    "Reset all controls to GTA Standard PC defaults ({}).",
-                    p.file_name().unwrap_or_default().to_string_lossy()
-                )
-            }),
-            2 => mouse::reset_standard_fps().map(|p| {
-                format!(
-                    "Applied Standard FPS preset (crouch=Shift, sprint=Ctrl; {}).",
+                    "Reset all controls to Classic PC defaults ({}).",
                     p.file_name().unwrap_or_default().to_string_lossy()
                 )
             }),
@@ -830,6 +870,12 @@ fn title_row(page: usize) -> Row {
 fn control_row_info(item: ControlRow) -> (&'static str, String, &'static str, &'static str) {
     let on_off = |v: bool| if v { "on".to_owned() } else { "off".to_owned() };
     match item {
+        ControlRow::Profile => (
+            "Controls profile",
+            mouse::profile().label().to_owned(),
+            "preset",
+            "Classic PC is the default. Shift runs, Ctrl crouches, and middle click switches panels while Tab is held. Picking a preset replaces every binding.",
+        ),
         ControlRow::Enabled => (
             "Mouse & keyboard",
             on_off(mouse::live_enabled()),
@@ -872,6 +918,16 @@ fn control_row_info(item: ControlRow) -> (&'static str, String, &'static str, &'
             },
             "Vehicle camera auto-center: on (stock), auto (1.5s mouse hold), or off (F8 cycles live when hooked).",
         ),
+        ControlRow::KeyboardDriving => (
+            "Keyboard driving",
+            on_off(mouse::keyboard_driving_wanted()),
+            if mouse::keyboard_driving_wanted() == crate::vehicle::keyboard_driving() {
+                "now"
+            } else {
+                "restart"
+            },
+            "At the wheel: W / S are gas / brake, Shift / Ctrl lean, Space is handbrake, horn/radio/headlights work (restart to apply).",
+        ),
         ControlRow::Bind(i) => {
             let m = mouse::CONTROLS[i];
             (m.label, mouse::format_binding(m.key), "rebind", m.about)
@@ -880,7 +936,7 @@ fn control_row_info(item: ControlRow) -> (&'static str, String, &'static str, &'
             "Reset / Preset",
             "choose...".to_owned(),
             "action",
-            "Reset to GTA Standard PC defaults or apply Standard FPS preset (crouch=Shift, sprint=Ctrl).",
+            "Reset to the Classic PC layout and default mouse settings.",
         ),
     }
 }
@@ -915,6 +971,7 @@ fn show_controls(s: &State) {
         let mut spans = vec![span(LABEL_AT, label, label_tone)];
         let tag_tone = match tag {
             "env" => Tone::Fixed,
+            "restart" => Tone::Later,
             _ => Tone::Now,
         };
         if selected && s.menu.rebind.is_some() {
