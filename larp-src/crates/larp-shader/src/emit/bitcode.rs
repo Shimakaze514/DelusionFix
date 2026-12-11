@@ -316,6 +316,25 @@ impl Module {
         }
     }
 
+    /// Each `cbufferLoadLegacy` on `handle`, before any clean-up: its constant row, and the
+    /// value added to that row if the row is `row + value` (`None` for a constant row).
+    #[cfg(test)]
+    pub(super) fn cbuffer_rows(&self, handle: V) -> Vec<(i64, Option<V>)> {
+        self.insts.iter().filter_map(|inst| {
+            let Op::Call(func, args) = &inst.op else { return None };
+            if !self.funcs[*func as usize].name.starts_with("dx.op.cbufferLoadLegacy.") || args.get(1) != Some(&handle) {
+                return None;
+            }
+            let row = *args.get(2)?;
+            if let Some(r) = self.int_value(row) {
+                return Some((r, None));
+            }
+            let V::Inst(i) = row else { return None };
+            let Op::Bin(Bin::Add, a, b) = self.insts[i as usize].op else { return None };
+            Some((self.int_value(a)?, Some(b)))
+        }).collect()
+    }
+
     /// Gives constant `old` the content of `new` (both stay valid).
     pub fn replace_const(&mut self, old: V, new: V) {
         if let (V::Const(o), V::Const(n)) = (old, new) {

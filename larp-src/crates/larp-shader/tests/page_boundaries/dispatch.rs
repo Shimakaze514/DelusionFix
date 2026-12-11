@@ -288,6 +288,7 @@ impl<'a> Stand<'a> {
             values[data.index as usize] = match data.root {
                 RootType::Constants if data.slot == 0 => args[data.dword as usize],
                 RootType::Other(USER_MEMORY_BASE) => 0,
+                RootType::Other(larp_shader::emit::USER_ZERO) => 0,
                 _ => panic!("unexpected user data {data:?}"),
             };
         }

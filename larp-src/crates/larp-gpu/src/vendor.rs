@@ -119,6 +119,9 @@ pub(crate) fn at_device(device: &ID3D12Device) {
     let umd = adapter.as_ref().and_then(|a| unsafe { a.CheckInterfaceSupport(&IDXGIDevice::IID) }.ok()).unwrap_or(0) as u64;
     VENDOR.store(desc.VendorId, Relaxed);
     larp_shader::emit::set_host_vendor(desc.VendorId);
+    // NVIDIA's graphics stages read user data at rows the driver cannot know
+    // (`larp_shader::emit::USER_ZERO`), whichever way the device was chosen.
+    larp_shader::emit::set_host_nvidia(desc.VendorId == NVIDIA);
 
     // The features, from the one query of `crate::hostcaps` (less what LARP_PRETEND_GPU hides).
     let caps = crate::hostcaps::of(device);
