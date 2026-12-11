@@ -47,10 +47,59 @@ const HUD_SHOP_MENU: u32 = 0x4ce0_2008; // joaat("shop_menu")
 const DEFAULT_CAMERA_SENS: f32 = 0.0015;
 /// The camera counts as live while the title asked for it this recently.
 const LIVE_US: u64 = 100_000;
-/// A second look camera that asks within this time gets the same motion.
+/// A second look camera that asks within this time gets the same motion
+/// even when `ENGINE_TIME_MS` is unavailable.
 const BLEND_US: u64 = 1_500;
+/// Maximum wall-clock gap over which a secondary camera in the same engine tick
+/// may share the latched delta (guards against paused engine clocks).
+const SAME_TICK_MAX_US: u64 = 50_000;
 /// Maximum age of the cached radial-wheel hint before falling back to a live HUD check.
 const RADIAL_HINT_MAX_AGE_US: u64 = 50_000;
+
+/// Two `i32` mouse counters packed into one `AtomicU64` so `(dx, dy)` are
+/// always accumulated and drained as an indivisible pair without diagonal tearing.
+///
+/// Ported from VODKA v0.5.3 (`crates/larp-hle/src/mouselook.rs`, GPL-3.0-or-later).
+pub(crate) struct AtomicPair(AtomicU64);
+
+impl AtomicPair {
+    pub(crate) const fn new() -> Self {
+        Self(AtomicU64::new(0))
+    }
+
+    #[inline]
+    fn pack(dx: i32, dy: i32) -> u64 {
+        u64::from(dx as u32) | (u64::from(dy as u32) << 32)
+    }
+
+    #[inline]
+    fn unpack(bits: u64) -> (i32, i32) {
+        (bits as u32 as i32, (bits >> 32) as u32 as i32)
+    }
+
+    pub(crate) fn add(&self, dx: i32, dy: i32) {
+        if dx == 0 && dy == 0 {
+            return;
+        }
+        let mut cur = self.0.load(Ordering::Relaxed);
+        loop {
+            let (cx, cy) = Self::unpack(cur);
+            let next = Self::pack(cx.saturating_add(dx), cy.saturating_add(dy));
+            match self.0.compare_exchange_weak(cur, next, Ordering::Release, Ordering::Relaxed) {
+                Ok(_) => return,
+                Err(actual) => cur = actual,
+            }
+        }
+    }
+
+    pub(crate) fn take(&self) -> (i32, i32) {
+        Self::unpack(self.0.swap(0, Ordering::AcqRel))
+    }
+
+    pub(crate) fn clear(&self) {
+        self.0.store(0, Ordering::Relaxed);
+    }
+}
 
 /// The image, once the look hook is in (0: not hooked).
 static BASE: AtomicUsize = AtomicUsize::new(0);
@@ -59,16 +108,19 @@ static AFTER: AtomicUsize = AtomicUsize::new(0);
 /// walking the HUD table on the camera thread.
 static RADIAL_WHEEL_CACHED: AtomicBool = AtomicBool::new(false);
 static RADIAL_WHEEL_CACHED_US: AtomicU64 = AtomicU64::new(0);
-/// Mouse counts not yet given to the camera.
-static MOTION: Mutex<Motion> = Mutex::new(Motion { pending: (0, 0), previous: None });
+/// Lock-free mouse counts not yet given to the camera (accumulated on the
+/// dedicated raw-input thread or the fallback `WM_INPUT` window pump).
+static RAW_DELTA: AtomicPair = AtomicPair::new();
+/// Last handed-out camera delta `(block, timestamp_us, engine_ms, dx, dy)` so
+/// a secondary camera blending in during the same engine tick gets the same motion.
+static LATCH: Mutex<(usize, u64, u32, i32, i32)> = Mutex::new((0, 0, 0, 0, 0));
+/// True once the dedicated `HWND_MESSAGE` raw-input thread (`vodka-raw-mouse`)
+/// has registered mouse `WM_INPUT` (`RIDEV_INPUTSINK`), decoupling mouse sampling
+/// from the title's once-per-frame `PeekMessageA` pump.
+static RAW_THREAD_ACTIVE: AtomicBool = AtomicBool::new(false);
 /// When the title last asked for the camera (µs since [`START`]; 0: never).
 static LAST_LOOK_US: AtomicU64 = AtomicU64::new(0);
 static START: LazyLock<Instant> = LazyLock::new(Instant::now);
-
-struct Motion {
-    pending: (i32, i32),
-    previous: Option<(usize, u64, (i32, i32))>,
-}
 
 static WANTED: LazyLock<bool> = LazyLock::new(|| {
     mouse::mnk_enabled()
@@ -140,20 +192,24 @@ fn cached_radial_wheel_active() -> bool {
     }
 }
 
+/// Whether the dedicated `HWND_MESSAGE` raw-input thread is active.
+/// When true, `mouse::register_raw_mouse` skips registering Raw Input on the
+/// game window so Win32 does not steal `WM_INPUT` back to the game's pump.
+pub fn raw_thread_active() -> bool {
+    RAW_THREAD_ACTIVE.load(Ordering::Acquire)
+}
+
 /// Raw mouse motion (counts), from `WM_INPUT` while the mouse is captured.
 pub fn add_motion(dx: i32, dy: i32) {
     if BASE.load(Ordering::Relaxed) != 0 {
-        let mut motion = MOTION.lock().unwrap_or_else(|e| e.into_inner());
-        motion.pending.0 = motion.pending.0.saturating_add(dx);
-        motion.pending.1 = motion.pending.1.saturating_add(dy);
+        RAW_DELTA.add(dx, dy);
     }
 }
 
 /// Drops motion not yet given to the camera (the mouse was let go).
 pub fn clear_motion() {
-    let mut motion = MOTION.lock().unwrap_or_else(|e| e.into_inner());
-    motion.pending = (0, 0);
-    motion.previous = None;
+    RAW_DELTA.clear();
+    *LATCH.lock().unwrap_or_else(|e| e.into_inner()) = (0, 0, 0, 0, 0);
 }
 
 /// Whether the mouse turns the camera directly now: the hook is in, the
@@ -167,24 +223,238 @@ pub fn camera_live() -> bool {
     last != 0 && now_us().saturating_sub(last) < LIVE_US && !cached_radial_wheel_active()
 }
 
-/// The motion since the last hand-out; repeated for the second camera that
-/// asks within [`BLEND_US`]. Motion gathered while the camera was not asked
-/// for (menus, the map) is dropped, so the view does not jump afterwards.
-fn take_motion(block: usize) -> (i32, i32) {
-    let now = now_us();
-    let mut motion = MOTION.lock().unwrap_or_else(|e| e.into_inner());
-    let last = LAST_LOOK_US.swap(now, Ordering::Relaxed);
-    if let Some((last_block, last_us, previous)) = motion.previous
-        && block != last_block
-        && now.saturating_sub(last_us) < BLEND_US
-    {
-        return previous;
+/// Decides whether a secondary camera block should reuse the latched delta from
+/// the same engine tick (or within [`BLEND_US`] if `engine_ms` is unavailable).
+#[inline]
+fn share_latched(
+    last_block: usize,
+    block: usize,
+    last_us: u64,
+    now: u64,
+    last_ms: u32,
+    engine_ms: u32,
+) -> bool {
+    if last_block == 0 || block == last_block {
+        return false;
     }
-    let pending = std::mem::take(&mut motion.pending);
-    let delta = if last == 0 || now.saturating_sub(last) >= LIVE_US { (0, 0) } else { pending };
-    motion.previous = Some((block, now, delta));
-    delta
+    let dt = now.saturating_sub(last_us);
+    dt < BLEND_US || (engine_ms != 0 && engine_ms == last_ms && dt < SAME_TICK_MAX_US)
 }
+
+/// The motion since the last hand-out; repeated for a secondary camera that
+/// asks in the same engine tick (or within [`BLEND_US`]). Motion gathered while
+/// the camera was not asked for (menus, the map) is dropped, so the view does
+/// not jump afterwards.
+fn take_motion(block: usize, engine_ms: u32) -> (i32, i32) {
+    let now = now_us();
+    let last = LAST_LOOK_US.swap(now, Ordering::Relaxed);
+    if last == 0 || now.saturating_sub(last) >= LIVE_US {
+        RAW_DELTA.clear();
+        *LATCH.lock().unwrap_or_else(|e| e.into_inner()) = (block, now, engine_ms, 0, 0);
+        return (0, 0);
+    }
+    let mut latch = LATCH.lock().unwrap_or_else(|e| e.into_inner());
+    let (last_block, last_us, last_ms, last_dx, last_dy) = *latch;
+    if share_latched(last_block, block, last_us, now, last_ms, engine_ms) {
+        return (last_dx, last_dy);
+    }
+    let (dx, dy) = RAW_DELTA.take();
+    *latch = (block, now, engine_ms, dx, dy);
+    (dx, dy)
+}
+
+fn parse_raw_thread_enabled(value: Option<&str>) -> bool {
+    !matches!(
+        value.map(|s| s.trim().to_ascii_lowercase()).as_deref(),
+        Some("0" | "off" | "false" | "no")
+    )
+}
+
+fn raw_thread_enabled() -> bool {
+    parse_raw_thread_enabled(std::env::var("LARP_MOUSE_RAW_THREAD").ok().as_deref())
+}
+
+#[cfg(windows)]
+unsafe extern "system" fn raw_wndproc(
+    hwnd: windows_sys::Win32::Foundation::HWND,
+    msg: u32,
+    wparam: usize,
+    lparam: isize,
+) -> isize {
+    use windows_sys::Win32::UI::Input::{
+        GetRawInputData, HRAWINPUT, MOUSE_MOVE_ABSOLUTE, RAWINPUT, RAWINPUTHEADER, RID_INPUT,
+        RIM_TYPEMOUSE,
+    };
+    use windows_sys::Win32::UI::WindowsAndMessaging::{DefWindowProcW, WM_INPUT};
+
+    if msg == WM_INPUT && mouse::mouse_captured() {
+        let mut buf = [0u64; 8];
+        let mut size = size_of_val(&buf) as u32;
+        // SAFETY: 64-byte aligned buffer is large enough for a mouse RAWINPUT (48 bytes on x64).
+        let read = unsafe {
+            GetRawInputData(
+                lparam as HRAWINPUT,
+                RID_INPUT,
+                buf.as_mut_ptr().cast(),
+                &mut size,
+                size_of::<RAWINPUTHEADER>() as u32,
+            )
+        };
+        if read != u32::MAX && (read as usize) >= size_of::<RAWINPUTHEADER>() {
+            // SAFETY: aligned buffer holding at least RAWINPUTHEADER.
+            let raw = unsafe { &*(buf.as_ptr() as *const RAWINPUT) };
+            if raw.header.dwType == RIM_TYPEMOUSE {
+                // SAFETY: `dwType == RIM_TYPEMOUSE` guarantees the `mouse` union arm is active.
+                let m = unsafe { &raw.data.mouse };
+                if (m.usFlags & MOUSE_MOVE_ABSOLUTE) == 0 {
+                    mouse::on_raw_mouse_motion(m.lLastX, m.lLastY);
+                }
+            }
+        }
+    }
+    // SAFETY: Win32 requires DefWindowProcW on WM_INPUT so the system frees the input buffer.
+    unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) }
+}
+
+/// Spawns a dedicated `HWND_MESSAGE` thread receiving mouse `WM_INPUT` via
+/// `RIDEV_INPUTSINK` so raw mouse reports accumulate in real time (1000 Hz+)
+/// instead of being batched behind the title's once-per-frame `PeekMessageA`
+/// pump (ported from VODKA v0.5.3 `vodka-raw-mouse`).
+#[cfg(windows)]
+fn start_raw_input_thread() {
+    static STARTED: std::sync::OnceLock<()> = std::sync::OnceLock::new();
+    if !raw_thread_enabled() {
+        tracing::info!(
+            "mouse camera: dedicated raw-input thread disabled (LARP_MOUSE_RAW_THREAD=0); using game window pump"
+        );
+        return;
+    }
+    STARTED.get_or_init(|| {
+        let (tx, rx) = std::sync::mpsc::sync_channel::<Result<(), String>>(1);
+        let spawned = std::thread::Builder::new()
+            .name("vodka-raw-mouse".into())
+            .spawn(move || {
+                use windows_sys::Win32::Foundation::ERROR_CLASS_ALREADY_EXISTS;
+                use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
+                use windows_sys::Win32::System::Threading::{
+                    GetCurrentThread, SetThreadPriority, THREAD_PRIORITY_ABOVE_NORMAL,
+                };
+                use windows_sys::Win32::UI::Input::{
+                    RAWINPUTDEVICE, RIDEV_INPUTSINK, RegisterRawInputDevices,
+                };
+                use windows_sys::Win32::UI::WindowsAndMessaging::{
+                    CreateWindowExW, DestroyWindow, DispatchMessageW, GetMessageW, HWND_MESSAGE,
+                    MSG, RegisterClassExW, WNDCLASSEXW,
+                };
+
+                // SAFETY: raising this lightweight I/O thread avoids mouse jitter under heavy CPU load.
+                unsafe {
+                    SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_ABOVE_NORMAL);
+                }
+                let class_name: Vec<u16> = "DelusionFixRawMouseInput\0".encode_utf16().collect();
+                // SAFETY: null requests the current executable's HMODULE.
+                let hinstance = unsafe { GetModuleHandleW(std::ptr::null()) };
+                let wc = WNDCLASSEXW {
+                    cbSize: size_of::<WNDCLASSEXW>() as u32,
+                    style: 0,
+                    lpfnWndProc: Some(raw_wndproc),
+                    cbClsExtra: 0,
+                    cbWndExtra: 0,
+                    hInstance: hinstance,
+                    hIcon: std::ptr::null_mut(),
+                    hCursor: std::ptr::null_mut(),
+                    hbrBackground: std::ptr::null_mut(),
+                    lpszMenuName: std::ptr::null(),
+                    lpszClassName: class_name.as_ptr(),
+                    hIconSm: std::ptr::null_mut(),
+                };
+                // SAFETY: valid WNDCLASSEXW with static wndproc and NUL-terminated class name.
+                if unsafe { RegisterClassExW(&wc) } == 0 {
+                    let err = std::io::Error::last_os_error();
+                    if err.raw_os_error() != Some(ERROR_CLASS_ALREADY_EXISTS as i32) {
+                        let _ = tx.send(Err(format!("RegisterClassExW failed: {err}")));
+                        return;
+                    }
+                }
+                // SAFETY: creates a hidden message-only window owned by this thread.
+                let hwnd = unsafe {
+                    CreateWindowExW(
+                        0,
+                        class_name.as_ptr(),
+                        std::ptr::null(),
+                        0,
+                        0,
+                        0,
+                        0,
+                        0,
+                        HWND_MESSAGE,
+                        std::ptr::null_mut(),
+                        hinstance,
+                        std::ptr::null(),
+                    )
+                };
+                if hwnd.is_null() {
+                    let err = std::io::Error::last_os_error();
+                    let _ = tx.send(Err(format!("CreateWindowExW(HWND_MESSAGE) failed: {err}")));
+                    return;
+                }
+                let rid = RAWINPUTDEVICE {
+                    usUsagePage: 0x01,
+                    usUsage: 0x02,
+                    dwFlags: RIDEV_INPUTSINK,
+                    hwndTarget: hwnd,
+                };
+                // SAFETY: registers mouse raw input for this thread's message-only window.
+                if unsafe { RegisterRawInputDevices(&rid, 1, size_of::<RAWINPUTDEVICE>() as u32) }
+                    == 0
+                {
+                    let err = std::io::Error::last_os_error();
+                    // SAFETY: destroy the message-only window we just created before bailing.
+                    unsafe { DestroyWindow(hwnd) };
+                    let _ = tx.send(Err(format!("RegisterRawInputDevices failed: {err}")));
+                    return;
+                }
+                RAW_THREAD_ACTIVE.store(true, Ordering::Release);
+                let _ = tx.send(Ok(()));
+                // SAFETY: `MSG` is a plain Win32 POD struct.
+                let mut msg: MSG = unsafe { std::mem::zeroed() };
+                // SAFETY: blocking message loop dedicated solely to our hidden raw-input window.
+                while unsafe { GetMessageW(&mut msg, hwnd, 0, 0) } > 0 {
+                    unsafe { DispatchMessageW(&msg) };
+                }
+                RAW_THREAD_ACTIVE.store(false, Ordering::Release);
+            });
+        match spawned {
+            Ok(_) => match rx.recv_timeout(std::time::Duration::from_millis(500)) {
+                Ok(Ok(())) => {
+                    tracing::info!(
+                        "mouse camera: dedicated raw-input thread active (vodka-raw-mouse, decoupled from game window pump)"
+                    );
+                }
+                Ok(Err(why)) => {
+                    tracing::warn!(
+                        why,
+                        "mouse camera: dedicated raw-input thread unavailable; falling back to game window pump"
+                    );
+                }
+                Err(_) => {
+                    tracing::warn!(
+                        "mouse camera: dedicated raw-input thread timed out starting; falling back to game window pump"
+                    );
+                }
+            },
+            Err(e) => {
+                tracing::warn!(
+                    error = %e,
+                    "mouse camera: could not spawn raw-input thread; falling back to game window pump"
+                );
+            }
+        }
+    });
+}
+
+#[cfg(not(windows))]
+fn start_raw_input_thread() {}
 
 unsafe extern "C" fn look_entered(regs: *mut Regs) {
     // SAFETY: `callhook`'s saved volatile registers and stack return slot.
@@ -213,16 +483,22 @@ unsafe extern "C" fn look_returned(_rax: u64, slot: *mut u64) {
         clear_motion();
         return;
     }
-    let (dx, dy) = take_motion(block as usize);
+    let base = BASE.load(Ordering::Relaxed);
+    // SAFETY: `base + ENGINE_TIME_MS` lies inside the mapped title image when `base != 0`.
+    let now_ms = if base != 0 {
+        unsafe { ((base + ENGINE_TIME_MS) as *const u32).read_unaligned() }
+    } else {
+        0
+    };
+    let (dx, dy) = take_motion(block as usize, now_ms);
     if dx == 0 && dy == 0 {
         return;
     }
     let _ = std::panic::catch_unwind(|| {
-        let base = BASE.load(Ordering::Relaxed);
         let sens = *CAMERA_SENS * mouse::camera_look_sensitivity();
         let invert_y = mouse::look_invert_y();
         // SAFETY: `block` is the live `LookInputBlock` whose callee just
-        // filled `+0x00..+0x38`; `base + ENGINE_TIME_MS` lies inside mapped `.data`.
+        // filled `+0x00..+0x38`.
         unsafe {
             let zoom_x = (block as *const u8).add(0x30).cast::<f32>().read_unaligned();
             let zoom_y = (block as *const u8).add(0x34).cast::<f32>().read_unaligned();
@@ -239,7 +515,6 @@ unsafe extern "C" fn look_returned(_rax: u64, slot: *mut u64) {
             heading_ptr.write_unaligned(if cur_h.is_finite() { cur_h + dh } else { dh });
             pitch_ptr.write_unaligned(if cur_p.is_finite() { cur_p + dp } else { dp });
             // The block's "looked lately" fields, as a stick that moved.
-            let now_ms = ((base + ENGINE_TIME_MS) as *const u32).read_unaligned();
             (block as *mut u8).add(0x8c).cast::<f32>().write_unaligned(1.0);
             (block as *mut u8).add(0x90).cast::<u32>().write_unaligned(now_ms);
             (block as *mut u8).add(0x94).write(1);
@@ -359,14 +634,63 @@ pub unsafe fn install(base: usize) {
     BASE.store(base, Ordering::Release);
     // SAFETY: the caller's promise; `hook_entry` checks the 8-byte prologue again.
     match unsafe { callhook::hook_entry(base + LOOK_PULL, &LOOK_PULL_PROLOGUE, look_entered) } {
-        Ok(()) => tracing::info!(
-            at = format_args!("{:#x}", PREFERRED + LOOK_PULL),
-            radians_per_count = *CAMERA_SENS,
-            "mouse camera: direct 1:1 camera hook installed (LARP_MOUSE_CAMERA=direct)"
-        ),
+        Ok(()) => {
+            tracing::info!(
+                at = format_args!("{:#x}", PREFERRED + LOOK_PULL),
+                radians_per_count = *CAMERA_SENS,
+                "mouse camera: direct 1:1 camera hook installed (LARP_MOUSE_CAMERA=direct)"
+            );
+            start_raw_input_thread();
+        }
         Err(e) => {
             BASE.store(0, Ordering::Release);
             tracing::warn!(error = %e, "mouse camera: hook not placed; the mouse stays on the right stick");
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{AtomicPair, parse_raw_thread_enabled, share_latched};
+
+    #[test]
+    fn atomic_pair_accumulates_and_drains_signed_deltas_without_carry_leak() {
+        let pair = AtomicPair::new();
+        assert_eq!(pair.take(), (0, 0));
+        // Negative dx must not borrow from dy, and negative dy must preserve sign.
+        pair.add(-12, 7);
+        pair.add(-3, -20);
+        pair.add(5, 1);
+        assert_eq!(pair.take(), (-10, -12));
+        assert_eq!(pair.take(), (0, 0));
+        pair.add(42, -99);
+        pair.clear();
+        assert_eq!(pair.take(), (0, 0));
+    }
+
+    #[test]
+    fn share_latched_shares_across_blending_cameras_in_same_engine_tick() {
+        // Same block never reuses latch (next frame of same camera drains fresh delta).
+        assert!(!share_latched(0x1000, 0x1000, 10_000, 10_500, 500, 500));
+        // Different block within 1.5 ms shares even without engine_ms.
+        assert!(share_latched(0x1000, 0x2000, 10_000, 11_000, 0, 0));
+        // Different block > 1.5 ms later in the SAME engine tick shares.
+        assert!(share_latched(0x1000, 0x2000, 10_000, 18_000, 500, 500));
+        // Different block in a NEW engine tick (> 1.5 ms later) drains fresh delta.
+        assert!(!share_latched(0x1000, 0x2000, 10_000, 43_333, 500, 533));
+        // Stale (> 50 ms) never shares even if engine clock paused.
+        assert!(!share_latched(0x1000, 0x2000, 10_000, 70_000, 500, 500));
+    }
+
+    #[test]
+    fn raw_thread_opt_out_parsing() {
+        assert!(parse_raw_thread_enabled(None));
+        assert!(parse_raw_thread_enabled(Some("")));
+        assert!(parse_raw_thread_enabled(Some("1")));
+        assert!(parse_raw_thread_enabled(Some("on")));
+        assert!(!parse_raw_thread_enabled(Some("0")));
+        assert!(!parse_raw_thread_enabled(Some(" off ")));
+        assert!(!parse_raw_thread_enabled(Some("FALSE")));
+        assert!(!parse_raw_thread_enabled(Some("no")));
     }
 }

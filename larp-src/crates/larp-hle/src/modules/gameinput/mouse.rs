@@ -54,8 +54,7 @@ pub fn mnk_enabled() -> bool {
     MNK_LIVE_ENABLED.load(Ordering::Relaxed)
 }
 
-static RAW_DX: AtomicI32 = AtomicI32::new(0);
-static RAW_DY: AtomicI32 = AtomicI32::new(0);
+static RAW_DELTA: crate::mousehook::AtomicPair = crate::mousehook::AtomicPair::new();
 static WHEEL_ACCUM: AtomicI32 = AtomicI32::new(0);
 static MOUSE_BUTTONS: AtomicU32 = AtomicU32::new(0);
 static CAPTURED: AtomicBool = AtomicBool::new(false);
@@ -1816,8 +1815,7 @@ pub fn mouse_captured() -> bool {
 }
 
 pub(super) fn discard_motion() {
-    RAW_DX.store(0, Ordering::Relaxed);
-    RAW_DY.store(0, Ordering::Relaxed);
+    RAW_DELTA.clear();
     WHEEL_ACCUM.store(0, Ordering::Relaxed);
     // F10 / other blocked input stops calling `mnk_pad`, which is what
     // otherwise clears this. Leave it set and the F10 Controls row (and
@@ -1916,6 +1914,21 @@ pub fn look_invert_y() -> bool {
     INVERT_Y.load(Ordering::Relaxed)
 }
 
+/// Accumulates relative raw mouse counts from either the dedicated
+/// `HWND_MESSAGE` raw-input thread (`mousehook`) or the fallback game-window
+/// `WM_INPUT` pump.
+pub(crate) fn on_raw_mouse_motion(dx: i32, dy: i32) {
+    if !CAPTURED.load(Ordering::Relaxed) || (dx == 0 && dy == 0) {
+        return;
+    }
+    RAW_DELTA.add(dx, dy);
+    crate::vehicle::note_mouse_motion();
+    // The direct camera's share (LARP_MOUSE_CAMERA=direct; nothing otherwise).
+    if !RIGHT_STICK_MOUSE_ACTIVE.load(Ordering::Relaxed) {
+        crate::mousehook::add_motion(dx, dy);
+    }
+}
+
 #[cfg(windows)]
 pub fn register_raw_mouse(hwnd: windows_sys::Win32::Foundation::HWND) {
     use windows_sys::Win32::UI::Input::{RAWINPUTDEVICE, RegisterRawInputDevices};
@@ -1923,6 +1936,12 @@ pub fn register_raw_mouse(hwnd: windows_sys::Win32::Foundation::HWND) {
         return;
     }
     let _ = load_config();
+    if crate::mousehook::raw_thread_active() {
+        tracing::info!(
+            "mouse: dedicated raw-input thread active; skipping game window Raw Input registration"
+        );
+        return;
+    }
     let rid = RAWINPUTDEVICE {
         usUsagePage: 0x01, // HID_USAGE_PAGE_GENERIC
         usUsage: 0x02,     // HID_USAGE_GENERIC_MOUSE
@@ -2174,7 +2193,7 @@ pub fn handle_window_message(
             false
         }
         wm::WM_INPUT => {
-            if !CAPTURED.load(Ordering::Relaxed) {
+            if !CAPTURED.load(Ordering::Relaxed) || crate::mousehook::raw_thread_active() {
                 return false;
             }
             let mut raw = std::mem::MaybeUninit::<RAWINPUT>::zeroed();
@@ -2194,15 +2213,7 @@ pub fn handle_window_message(
                     let m = unsafe { raw.data.mouse };
                     if (m.usFlags & 1) == 0 {
                         // Relative motion
-                        RAW_DX.fetch_add(m.lLastX, Ordering::Relaxed);
-                        RAW_DY.fetch_add(m.lLastY, Ordering::Relaxed);
-                        if m.lLastX != 0 || m.lLastY != 0 {
-                            crate::vehicle::note_mouse_motion();
-                        }
-                        // The direct camera's share (LARP_MOUSE_CAMERA=direct; nothing otherwise).
-                        if !RIGHT_STICK_MOUSE_ACTIVE.load(Ordering::Relaxed) {
-                            crate::mousehook::add_motion(m.lLastX, m.lLastY);
-                        }
+                        on_raw_mouse_motion(m.lLastX, m.lLastY);
                     }
                 }
             }
@@ -2687,8 +2698,9 @@ pub(super) fn mnk_pad(keys: &[KeyState]) -> PadState {
         Ordering::Relaxed,
     );
 
-    let dx = RAW_DX.swap(0, Ordering::Relaxed) as f32;
-    let dy = RAW_DY.swap(0, Ordering::Relaxed) as f32;
+    let (raw_dx, raw_dy) = RAW_DELTA.take();
+    let dx = raw_dx as f32;
+    let dy = raw_dy as f32;
     let sens = camera_look_sensitivity();
     let invert_y = INVERT_Y.load(Ordering::Relaxed);
     let (left_drag, right_drag) = {
