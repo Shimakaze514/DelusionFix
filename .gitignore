@@ -14,3 +14,4 @@ settings.ini
 .DS_Store
 Thumbs.db
 releases/
+.toolchain/
